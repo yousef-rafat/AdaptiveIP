@@ -1,0 +1,150 @@
+import torch
+import numpy as np
+import torch.nn.functional as F
+from scipy.ndimage import guassian_filter
+from colour_demosaicing import demosaicing_CFA_Bayer_Malvar2004, demosaicing_CFA_Bayer_bilinear
+
+
+def fft2(img):
+    # we use fft-shift because the algorithims and code depend on images being in freq domain
+    if isinstance(img, np.ndarray):
+        img = torch.from_numpy(img)
+    
+    #batch check
+    if img.ndim == 3:
+        img = img.unsqueeze(0)
+    
+    f = torch.fft.fft2(img, dim = (-2, -1))
+    f = torch.fft.fftshift(img, dim = -2)
+
+    return f
+
+def ifft2(img):
+    f = torch.fft.ifftshift(img, dim = -2)
+    f = torch.fft.ifft2(f, dim = (-2, -1))
+    return f
+
+
+# we use r_min in log polar functions to avoid log(0)
+def to_log_polar(fft_mag, n_r=64, n_theta=64, r_min=1.0):
+    B, C, H, W = fft_mag.shape
+    device = fft_mag.device
+
+    # get the log polar coords
+    r_max = np.sqrt((H / 2.0) ** 2 +  (W / 2.0) ** 2)
+    log_r = torch.linspace(np.log(r_min), np.log(r_max), n_r, device=device)
+    theta = torch.linspace(0, 2 * torch.pi, n_theta, device=device)
+
+    # return them back to cartesian and normalize to [-1, 1]
+    R, T = torch.meshgrid(log_r, theta, indexing = 'ij')
+    r_polar = torch.exp(R)
+    x = r_polar * torch.cos(T) + (W / 2.0)
+    y = r_polar * torch.sin(T) + (H / 2.0)
+
+    x_norm = (2.0 * x / (W - 1)) - 1.0
+    y_norm = (2.0 * y / (H - 1)) - 1.0
+
+    # sampling of the grid
+    grid = torch.stack([x_norm, y_norm], dim = -1)
+    grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
+
+    return F.grid_sample(fft_mag, grid, "bilinear", padding_mode="zeros", align_corners=False)
+
+
+def from_log_polar(log_mask, image_shape, r_min = 1.0):
+    device = log_mask.device
+    B, C, n_r, n_theta = log_mask.shape
+    H, W = image_shape
+
+    # get rmax and put the H and W into a grid
+    r_max = np.sqrt((H / 2.0) ** 2 +  (W / 2.0) ** 2)
+    Y, X = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing = 'ij')
+
+    # center the grid because the zero-frequency dc components are in the middle
+    # because of the fft shift we did
+    Y_center = Y - (H / 2.0)
+    X_center = X - (W / 2.0)
+
+    r = torch.sqrt(Y_center ** 2 + X_center ** 2)
+    # [-pi, pi] to [0, 2*pi] to match the rest of the codebase
+    theta = torch.atan2(Y_center, X_center) % (2 * torch.pi)
+
+    log_r = torch.log(torch.clamp(r, min=r_min))
+    r_norm = 2.0 * (log_r - np.log(r_min)) / (np.log(r_max) - np.log(r_min)) - 1.0
+    theta_norm = (theta / torch.pi) - 1.0
+
+    grid = torch.stack([theta_norm, r_norm], dim = -1)
+    grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
+
+    return F.grid_sample(log_mask, grid, "bilinear", padding_mode="zeros", align_corners=False)
+
+# apply camera subsampling of the moire by the sensor artificially causing how moire happens
+# when using a camera (the camera's pixel size (sampling of light) is below Nyquist frequency causing sine wave artifacts)
+# ending with recreating the demosaicing artifacts that appear after moire
+# the sensor pitch simulate the effects of a further camera
+def apply_camera_sampling(display, sensor_pitch=2, blur_sigma=0.0, method="malvar"):
+    _, H, W = display.shape
+
+    blurred = guassian_filter(display, sigma=(0, blur_sigma, 0))
+
+    sensor_h = H // sensor_pitch
+    sensor_w = (W // 3) // sensor_pitch
+    
+    # crop to the multiple of height and width (after H //)
+    H_crop = sensor_h * sensor_pitch
+    W_crop = sensor_w * sensor_pitch * 3
+    cropped = blurred[:H_crop, :W_crop, :]
+    
+    # Reshape into a 5D block grid for fast vectorized sampling
+    blocks = cropped.reshape(sensor_h, sensor_pitch, sensor_w, sensor_pitch * 3, 3)
+    
+    # get the bayer subpixels
+    raw_r = blocks[:, :, :, 0::3, 0].mean(axis=(1, 3))
+    raw_g1 = blocks[:, 0, :, 1::3, 1].mean(axis=-1)
+    raw_g2 = blocks[:, 1, :, 1::3, 1].mean(axis=-1)
+    raw_b = blocks[:, :, :, 2::3, 2].mean(axis=(1, 3))
+    
+    # packing into an R_G1_G2_B array
+    bayer = np.zeros((sensor_h * sensor_pitch, sensor_w * sensor_pitch), dtype=np.float32)
+    bayer[0::2, 0::2] = raw_r
+    bayer[0::2, 1::2] = raw_g1
+    bayer[1::2, 0::2] = raw_g2
+    bayer[1::2, 1::2] = raw_b
+    
+    if method == 'malvar':
+        rgb = demosaicing_CFA_Bayer_Malvar2004(bayer, pattern='RGGB')
+    else:
+        rgb = demosaicing_CFA_Bayer_bilinear(bayer, pattern='RGGB')
+        
+    return rgb
+
+class IRRSmoother:
+    def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
+        self.alpha = alpha
+        self.motion_threshold = motion_threshold
+        self.deivce = device
+        self.predicted_mask = None
+        self.previous_image = None
+    def __call__(self, current_image, current_mask):
+
+        if self.predicted_mask is None and self.previous_image is None:
+            self.predicted_mask = current_mask.clone()
+            self.previous_image = current_image.clone()
+        
+        # Absolute mean squarred difference
+        with torch.no_grad():
+            frame_changes = torch.mean(torch.abs(current_image - self.previous_image))
+        
+        # bypass smoothing when the camera motion is too strong
+        if frame_changes > self.motion_threshold:
+            smoothed_mask = current_mask
+        else:
+            # to avoid ghosting artifact (previous frame appearing in the current frame)
+            # when rapid camera movement happens [implementing IIR filter]
+            smoothed_mask = self.alpha * self.predicted_mask + (1 - self.alpha) * current_mask
+
+        self.predicted_mask = smoothed_mask.clone()
+        self.previous_image = current_image.clone()
+
+        return smoothed_mask
+     
