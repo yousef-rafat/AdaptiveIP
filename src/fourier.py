@@ -147,4 +147,19 @@ class IRRSmoother:
         self.previous_image = current_image.clone()
 
         return smoothed_mask
-     
+
+def create_subpixel_space(image, subpixel_scale=3):
+    H, W, C = image.shape
+    return (
+        image[:, :, :, None] * np.eye(subpixel_scale))\
+            .reshape(H, W * subpixel_scale, C
+    )
+
+def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_sigma=0.8, noise_sigma=0.01):
+    img = create_subpixel_space(image, subpixel_scale)
+    img = apply_camera_sampling(img, sensor_pitch, blur_sigma)
+
+    # add noise for regularization and for simulating camera sensor noise
+    normal_noise = np.random.normal(0, noise_sigma, img.shape)
+    img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
+    return img
