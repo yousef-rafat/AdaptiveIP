@@ -17,6 +17,7 @@ def extract_video_av(path):
 
     container.close()
     return torch.from_numpy(frames)
+
 class MirageDataset(torch.utils.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
         self.dir = dir
