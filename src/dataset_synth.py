@@ -1,3 +1,4 @@
+import av
 import os
 import glob
 import torch
@@ -7,6 +8,16 @@ from PIL import Image
 import torchvision.io as tv_io
 from fourier import synthesize_physical_moire
 
+def extract_video_av(path):
+    container = av.open(path)
+    vid = container.streams.video[0]
+
+    frames = []
+    for frame in container.decode(vid):
+        frames.append(frame.to_ndarray(format="rgb24"))
+
+    container.close()
+    return torch.from_numpy(frames)
 class MirageDataset(torch.utils.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
         self.dir = dir
@@ -46,7 +57,7 @@ class MirageDataset(torch.utils.Dataset):
             return torch.from_numpy(np.array(img).astype(torch.float32) / 255.0).permute(2, 0, 1)
         
     def _load_and_crop_video(self, path, crop=False):
-        vid = tv_io.read_path(path, pts_units = "sec", output_format="THWC")
+        vid = extract_video_av(path)
         T, H, W, _ = vid.shape
         if T < self.seq_len:
             logging.warning("Video Sequence is shorted than self.seq_len: " + self.seq_len)
@@ -67,18 +78,18 @@ class MirageDataset(torch.utils.Dataset):
                 align_corners=False
             ).permute(0, 2, 3, 1) 
 
-        return vid
+        return vid.permute(0, 3, 1, 2)
     
     def __getitem__(self, idx):
 
         path = self.file_paths[idx]
         if self.is_video:
-            img = self._load_and_crop_video(path)
+            img = self._load_and_crop_video(path, crop=True)
             if img is None:
                 # TODO: handle none in the training loop
                 return None, None
         else:
-            img = self._load_and_crop(path).unsqueeze(0)
+            img = self._load_and_crop(path, crop=True).unsqueeze(0)
 
         no_moire_percentage = np.random.uniform(0.0, 1.0)
         if self.is_video:
