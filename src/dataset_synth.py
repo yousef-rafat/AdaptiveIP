@@ -5,7 +5,6 @@ import torch
 import logging
 import numpy as np
 from PIL import Image
-import torchvision.io as tv_io
 from fourier import synthesize_physical_moire
 
 def extract_video_av(path):
