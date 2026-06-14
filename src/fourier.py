@@ -151,8 +151,8 @@ class IRRSmoother:
 def create_subpixel_space(image, subpixel_scale=3):
     H, W, C = image.shape
     return (
-        image[:, :, :, None] * np.eye(subpixel_scale))\
-            .reshape(H, W * subpixel_scale, C
+        image[:, :, :, None] * np.eye(subpixel_scale)\
+            .reshape(H, W * subpixel_scale, C)
     )
 
 def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_sigma=0.8, noise_sigma=0.01):
