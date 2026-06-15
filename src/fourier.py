@@ -22,7 +22,7 @@ def fft2(img):
 def ifft2(img):
     f = torch.fft.ifftshift(img, dim = -2)
     f = torch.fft.ifft2(f, dim = (-2, -1))
-    return f
+    return f.real
 
 
 # we use r_min in log polar functions to avoid log(0)
