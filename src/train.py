@@ -1,4 +1,7 @@
+import os
 import torch
+import tarfile
+import urllib.request
 import torch.nn.functional as F
 from dataclasses import dataclass
 from safetensors.torch import save_file
@@ -18,7 +21,7 @@ def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01)
     loss = F.l1_loss(torch.view_as_real(restored_fft), torch.view_as_real(clean_fft))
     
     loss_temp = 0.0
-    if restored_fft.size(1) > 1: # if temporal exists:
+    if H_mask.size(1) > 1: # if temporal exists:
         current_mask = H_mask[:, 1:] # frames: [1, 2]
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
         loss_temp = F.l1_loss(current_mask, prev_mask)
@@ -73,13 +76,32 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
 
     return MirageReturn(clean_img=img_updated, loss=loss)
 
-def download_imagenet():
-    pass
+
+def download_imagenet(dest_dir="./data"):
+    os.makedirs(dest_dir, exist_ok=True)
+    url = "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz"
+    target_path = os.path.join(dest_dir, "imagenette2-320.tgz")
+    extracted_path = os.path.join(dest_dir, "imagenette2-320")
+    
+    if not os.path.exists(extracted_path):
+        urllib.request.urlretrieve(url, target_path)
+        with tarfile.open(target_path, "r:gz") as tar:
+            tar.extractall(path=dest_dir)
+        # Clean up compressed tgz file
+        os.remove(target_path)
+        print("Dataset downloaded and extracted successfully.")
+        
+    return os.path.join(extracted_path, "train")
 
 
 def train(is_video = False):
-    model = SpectralAttenuationNet(in_ch=16)
-    dataset = MirageDataset("./data", size=256, is_video=is_video)
+
+    # TODO: Figure data path for video
+    if not is_video:
+        data_path = download_imagenet()
+
+    model = SpectralAttenuationNet(in_ch=3)
+    dataset = MirageDataset(data_path, size=256, is_video=is_video)
     dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -96,7 +118,7 @@ def train(is_video = False):
             optimizer.step()
             optimizer.zero_grad()
 
-            if i % 20:
+            if (i % 20) == 0:
                 print(f"Step: {i}, Loss: {i}", flush=True)
 
-    save_file(model, "model.safetensors")
+    save_file(model.state_dict(), "model.safetensors")
