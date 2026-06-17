@@ -40,8 +40,8 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
     B, T, C, H, W = moire_batch.shape
     BT = B * T
 
-    moire_batch = moire_batch.view(BT, C, H, W)
-    clean_batch = clean_batch.view(BT, C, H, W)
+    moire_batch = moire_batch.view(BT, C, H, W).to(device)
+    clean_batch = clean_batch.view(BT, C, H, W).to(device)
 
     moire_fft_img = fft2(moire_batch)
 
@@ -78,6 +78,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
 
 
 def download_imagenet(dest_dir="./data"):
+    dest_dir = os.path.abspath(dest_dir)
     os.makedirs(dest_dir, exist_ok=True)
     url = "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz"
     target_path = os.path.join(dest_dir, "imagenette2-320.tgz")
@@ -104,6 +105,7 @@ def train(is_video = False):
     dataset = MirageDataset(data_path, size=256, is_video=is_video)
     dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr = 1e-5, weight_decay=0.01)
 

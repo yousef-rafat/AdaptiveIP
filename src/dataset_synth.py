@@ -18,7 +18,7 @@ def extract_video_av(path):
     container.close()
     return torch.from_numpy(np.stack(frames))
 
-class MirageDataset(torch.utils.Dataset):
+class MirageDataset(torch.utils.data.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
         self.dir = dir
         self.size = size
@@ -28,8 +28,8 @@ class MirageDataset(torch.utils.Dataset):
 
         def _handle_dir_or_file(d):
             if os.path.isdir(d):
-                return [os.path.join(dir, f) for f in os.listdir(d)]
-            return [os.path.join(dir, d)]
+                return [os.path.join(d, f) for f in os.listdir(d)]
+            return [d]
 
         # 1-d file-path list regardless of directories or files
         self.file_paths = sorted([
@@ -54,7 +54,7 @@ class MirageDataset(torch.utils.Dataset):
             else:
                 img = img.resize((self.size, self.size), Image.Resampling.LANCZOS)
 
-            return torch.from_numpy(np.array(img).astype(torch.float32) / 255.0).permute(2, 0, 1)
+            return torch.from_numpy(np.array(img).astype(np.float32) / 255.0).permute(2, 0, 1)
         
     def _load_and_crop_video(self, path, crop=False):
         vid = extract_video_av(path)

@@ -1,7 +1,7 @@
 import torch
 import numpy as np
 import torch.nn.functional as F
-from scipy.ndimage import guassian_filter
+from scipy.ndimage import gaussian_filter
 from colour_demosaicing import demosaicing_CFA_Bayer_Malvar2004, demosaicing_CFA_Bayer_bilinear
 
 
@@ -85,7 +85,7 @@ def from_log_polar(log_mask, image_shape, r_min = 1.0):
 def apply_camera_sampling(display, sensor_pitch=2, blur_sigma=0.0, method="malvar"):
     _, H, W = display.shape
 
-    blurred = guassian_filter(display, sigma=(0, blur_sigma, 0))
+    blurred = gaussian_filter(display, sigma=(0, blur_sigma, 0))
 
     sensor_h = H // sensor_pitch
     sensor_w = (W // 3) // sensor_pitch
