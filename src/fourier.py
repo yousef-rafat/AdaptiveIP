@@ -162,4 +162,4 @@ def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_si
     # add noise for regularization and for simulating camera sensor noise
     normal_noise = np.random.normal(0, noise_sigma, img.shape)
     img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
-    return img
+    return torch.from_numpy(img).permute(2, 0, 1)

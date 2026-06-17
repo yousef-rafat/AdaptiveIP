@@ -16,7 +16,7 @@ def extract_video_av(path):
         frames.append(frame.to_ndarray(format="rgb24"))
 
     container.close()
-    return torch.from_numpy(frames)
+    return torch.from_numpy(np.stack(frames))
 
 class MirageDataset(torch.utils.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
@@ -27,7 +27,7 @@ class MirageDataset(torch.utils.Dataset):
         self.no_moire_percentage = no_moire_percentage
 
         def _handle_dir_or_file(d):
-            if os.isdir(d):
+            if os.path.isdir(d):
                 return [os.path.join(dir, f) for f in os.listdir(d)]
             return [os.path.join(dir, d)]
 
@@ -58,6 +58,8 @@ class MirageDataset(torch.utils.Dataset):
         
     def _load_and_crop_video(self, path, crop=False):
         vid = extract_video_av(path)
+        vid = vid.float() / 255.0
+
         T, H, W, _ = vid.shape
         if T < self.seq_len:
             logging.warning("Video Sequence is shorted than self.seq_len: " + self.seq_len)
@@ -92,18 +94,16 @@ class MirageDataset(torch.utils.Dataset):
             img = self._load_and_crop(path, crop=True).unsqueeze(0)
 
         no_moire_percentage = np.random.uniform(0.0, 1.0)
-        if self.is_video:
-            clean_images = []
-            for t in img:
-                # shift by 2 pixels
-                img = torch.roll(img, shifts=2*t, dims = 1)
-                # random start
-                start_idx = np.random.randint(0, img.shape[0])
-                clean_images.append(img[start_idx + self.seq_len])
-            img = torch.stack(clean_images)
 
         if no_moire_percentage > self.no_moire_percentage:
-            noise = synthesize_physical_moire(img, blur_sigma=np.random.uniform(0.6, 1.0))
+            noise = torch.stack(
+                [
+                    synthesize_physical_moire(
+                        frame.permute(1, 2, 0).numpy(), blur_sigma=np.random.uniform(0.6, 1.0)
+                    )
+                    for frame in img
+                ]
+            )
         else:
             noise = img.clone()
 
