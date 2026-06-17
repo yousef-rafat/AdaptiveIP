@@ -9,15 +9,23 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 
-def mirage_loss_function(restored_fft, clean_fft):
+def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01):
     # spectral loss in freq domain:
     # F_moire * H_mask - F_clean
     loss = F.l1_loss(torch.view_as_real(restored_fft), torch.view_as_real(clean_fft))
-    if restored_fft.size(0) > 1: # if temporal exists:
-        pass
-    return loss
+    
+    loss_temp = 0.0
+    if restored_fft.size(1) > 1: # if temporal exists:
+        current_mask = H_mask[:, 1:] # frames: [1, 2]
+        prev_mask = H_mask[:, :-1] # frames: [0, 1]
+        loss_temp = F.l1_loss(current_mask, prev_mask)
+
+    return loss + (loss_temp * alpha_temporal)
 
 def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
+    """
+    Fourier -> normalization -> log polar -> model -> cartesian -> protect low freq -> loss_fn
+    """
     if moire_batch.ndim == 4:
         moire_batch = moire_batch.unsqueeze(0)
     if clean_batch.ndim == 4:
@@ -58,7 +66,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
 
     loss = None
     if call_loss:
-        loss = mirage_loss_function(fft_img_updated, fft_clean_img)
+        loss = mirage_loss_function(fft_img_updated, fft_clean_img, attentuation_mask)
 
     return MirageReturn(clean_img=img_updated, loss=loss)
 
