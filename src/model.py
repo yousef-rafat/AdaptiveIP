@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 class SpectralAttenuationNet(nn.Module):
-    def __init__(self, in_ch=1):
+    def __init__(self, in_ch=3):
         super().__init__()
         # assumes n_r=64, n_theta=64
 

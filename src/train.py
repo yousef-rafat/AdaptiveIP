@@ -1,6 +1,9 @@
 import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
+from safetensors.torch import save_file
+from dataset_synth import MirageDataset
+from model import SpectralAttenuationNet
 from fourier import fft2, ifft2, to_log_polar, from_log_polar
 
 @dataclass
@@ -70,6 +73,30 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
 
     return MirageReturn(clean_img=img_updated, loss=loss)
 
-
-def train():
+def download_imagenet():
     pass
+
+
+def train(is_video = False):
+    model = SpectralAttenuationNet(in_ch=16)
+    dataset = MirageDataset("./data", size=256, is_video=is_video)
+    dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr = 1e-5, weight_decay=0.01)
+
+    print("started training")
+    for epoch in range(1, 11):
+        print(f"Epoch: {epoch}")
+        for i, (clean_img, noisy_img) in enumerate(dataset):
+            output = forward_pass(noisy_img, clean_img, model, device, call_loss=True)
+            loss = output.loss
+
+            loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+
+            if i % 20:
+                print(f"Step: {i}, Loss: {i}", flush=True)
+
+    save_file(model, "model.safetensors")
