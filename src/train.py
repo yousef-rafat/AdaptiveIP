@@ -1,5 +1,67 @@
 import torch
+import torch.nn.functional as F
+from dataclasses import dataclass
+from fourier import fft2, ifft2, to_log_polar, from_log_polar
+
+@dataclass
+class MirageReturn:
+    clean_img: torch.Tensor
+    loss: torch.Tensor = None
 
 
-def mirage_loss_function(restored_img, clean_img, H_mask):
+def mirage_loss_function(restored_fft, clean_fft):
+    # spectral loss in freq domain:
+    # F_moire * H_mask - F_clean
+    loss = F.l1_loss(torch.view_as_real(restored_fft), torch.view_as_real(clean_fft))
+    if restored_fft.size(0) > 1: # if temporal exists:
+        pass
+    return loss
+
+def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
+    if moire_batch.ndim == 4:
+        moire_batch = moire_batch.unsqueeze(0)
+    if clean_batch.ndim == 4:
+        clean_batch = clean_batch.unsqueeze(0)
+
+    B, T, C, H, W = moire_batch.shape
+    BT = B * T
+
+    moire_batch = moire_batch.view(BT, C, H, W)
+    clean_batch = clean_batch.view(BT, C, H, W)
+
+    moire_fft_img = fft2(moire_batch)
+
+    # normalize using the log norm because of using log polar (min-max)
+    mag_from_moire = torch.log(torch.abs(moire_fft_img))
+    min_mag = mag_from_moire.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1)
+    max_mag = mag_from_moire.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1)
+
+    moire_fft_mag = (mag_from_moire - min_mag) / (max_mag - min_mag + 1e-8)
+    moire_fft_mag = to_log_polar(moire_fft_mag)
+
+    attentuation_mask = model(moire_fft_mag)
+    returned_mask = from_log_polar(attentuation_mask, image_shape=(H, W))
+
+    # protect the dc and low frequencies are moire live in the mid-to-high frequencies
+    ys = torch.linspace(-1, 1, H, device=device)
+    xs = torch.linspace(-1, 1, W, device=device)
+    yy, xx = torch.meshgrid(ys, xs, indexing='ij')
+    pixel_space_r = torch.sqrt((xx * W/2) ** 2 + (yy * H/2) ** 2).unsqueeze(0).unsqueeze(0)
+    attentuation_mask = torch.where(
+        pixel_space_r < 8.0, torch.ones_like(returned_mask), returned_mask
+    ) # could increase to 12?
+
+    attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
+    fft_img_updated = moire_fft_img * attentuation_mask
+    fft_clean_img = fft2(clean_batch)
+    img_updated = ifft2(fft_img_updated)
+
+    loss = None
+    if call_loss:
+        loss = mirage_loss_function(fft_img_updated, fft_clean_img)
+
+    return MirageReturn(clean_img=img_updated, loss=loss)
+
+
+def train():
     pass
