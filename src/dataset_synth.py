@@ -88,7 +88,6 @@ class MirageDataset(torch.utils.data.Dataset):
         if self.is_video:
             img = self._load_and_crop_video(path, crop=True)
             if img is None:
-                # TODO: handle none in the training loop
                 return None, None
         else:
             img = self._load_and_crop(path, crop=True).unsqueeze(0)

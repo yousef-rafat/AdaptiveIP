@@ -27,7 +27,11 @@ def ifft2(img):
 
 # we use r_min in log polar functions to avoid log(0)
 def to_log_polar(fft_mag, n_r=64, n_theta=64, r_min=1.0):
-    B, C, H, W = fft_mag.shape
+    """
+        Create Polar Coords -> Convert Them to Cartesian -> Normalize Them ->
+        then use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
+    """
+    B, _, H, W = fft_mag.shape
     device = fft_mag.device
 
     # get the log polar coords
@@ -78,6 +82,36 @@ def from_log_polar(log_mask, image_shape, r_min = 1.0):
 
     return F.grid_sample(log_mask, grid, "bilinear", padding_mode="zeros", align_corners=False)
 
+class IRRSmoother:
+    def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
+        self.alpha = alpha
+        self.motion_threshold = motion_threshold
+        self.deivce = device
+        self.predicted_mask = None
+        self.previous_image = None
+    def __call__(self, current_image, current_mask):
+
+        if self.predicted_mask is None and self.previous_image is None:
+            self.predicted_mask = current_mask.clone()
+            self.previous_image = current_image.clone()
+        
+        # Absolute mean squarred difference
+        with torch.no_grad():
+            frame_changes = torch.mean(torch.abs(current_image - self.previous_image))
+        
+        # bypass smoothing when the camera motion is too strong
+        if frame_changes > self.motion_threshold:
+            smoothed_mask = current_mask
+        else:
+            # to avoid ghosting artifact (previous frame appearing in the current frame)
+            # when rapid camera movement happens [implementing IIR filter]
+            smoothed_mask = self.alpha * self.predicted_mask + (1 - self.alpha) * current_mask
+
+        self.predicted_mask = smoothed_mask.clone()
+        self.previous_image = current_image.clone()
+
+        return smoothed_mask
+
 # apply camera subsampling of the moire by the sensor artificially causing how moire happens
 # when using a camera (the camera's pixel size (sampling of light) is below Nyquist frequency causing sine wave artifacts)
 # ending with recreating the demosaicing artifacts that appear after moire
@@ -118,35 +152,6 @@ def apply_camera_sampling(display, sensor_pitch=2, blur_sigma=0.0, method="malva
         
     return rgb
 
-class IRRSmoother:
-    def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
-        self.alpha = alpha
-        self.motion_threshold = motion_threshold
-        self.deivce = device
-        self.predicted_mask = None
-        self.previous_image = None
-    def __call__(self, current_image, current_mask):
-
-        if self.predicted_mask is None and self.previous_image is None:
-            self.predicted_mask = current_mask.clone()
-            self.previous_image = current_image.clone()
-        
-        # Absolute mean squarred difference
-        with torch.no_grad():
-            frame_changes = torch.mean(torch.abs(current_image - self.previous_image))
-        
-        # bypass smoothing when the camera motion is too strong
-        if frame_changes > self.motion_threshold:
-            smoothed_mask = current_mask
-        else:
-            # to avoid ghosting artifact (previous frame appearing in the current frame)
-            # when rapid camera movement happens [implementing IIR filter]
-            smoothed_mask = self.alpha * self.predicted_mask + (1 - self.alpha) * current_mask
-
-        self.predicted_mask = smoothed_mask.clone()
-        self.previous_image = current_image.clone()
-
-        return smoothed_mask
 
 def create_subpixel_space(image, subpixel_scale=3):
     H, W, C = image.shape

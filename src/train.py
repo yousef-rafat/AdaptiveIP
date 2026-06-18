@@ -1,6 +1,7 @@
 import os
 import torch
 import tarfile
+import logging
 import urllib.request
 import torch.nn.functional as F
 from dataclasses import dataclass
@@ -113,6 +114,11 @@ def train(is_video = False):
     for epoch in range(1, 11):
         print(f"Epoch: {epoch}")
         for i, (clean_img, noisy_img) in enumerate(dataset):
+
+            if clean_img is None:
+                logging.warning("Video Skipped")
+                continue
+
             output = forward_pass(noisy_img, clean_img, model, device, call_loss=True)
             loss = output.loss
 
