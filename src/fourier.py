@@ -15,7 +15,7 @@ def fft2(img):
         img = img.unsqueeze(0)
     
     f = torch.fft.fft2(img, dim = (-2, -1))
-    f = torch.fft.fftshift(img, dim = -2)
+    f = torch.fft.fftshift(f, dim = -2)
 
     return f
 
@@ -52,7 +52,7 @@ def to_log_polar(fft_mag, n_r=64, n_theta=64, r_min=1.0):
     grid = torch.stack([x_norm, y_norm], dim = -1)
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
 
-    return F.grid_sample(fft_mag, grid, "bilinear", padding_mode="zeros", align_corners=False)
+    return F.grid_sample(fft_mag, grid.to(fft_mag.dtype), "bilinear", padding_mode="zeros", align_corners=False)
 
 
 def from_log_polar(log_mask, image_shape, r_min = 1.0):
@@ -80,7 +80,7 @@ def from_log_polar(log_mask, image_shape, r_min = 1.0):
     grid = torch.stack([theta_norm, r_norm], dim = -1)
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
 
-    return F.grid_sample(log_mask, grid, "bilinear", padding_mode="zeros", align_corners=False)
+    return F.grid_sample(log_mask, grid.to(log_mask.dtype), "bilinear", padding_mode="zeros", align_corners=False)
 
 class IRRSmoother:
     def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
@@ -117,7 +117,7 @@ class IRRSmoother:
 # ending with recreating the demosaicing artifacts that appear after moire
 # the sensor pitch simulate the effects of a further camera
 def apply_camera_sampling(display, sensor_pitch=2, blur_sigma=0.0, method="malvar"):
-    _, H, W = display.shape
+    H, W, _ = display.shape
 
     blurred = gaussian_filter(display, sigma=(0, blur_sigma, 0))
 
@@ -156,7 +156,7 @@ def apply_camera_sampling(display, sensor_pitch=2, blur_sigma=0.0, method="malva
 def create_subpixel_space(image, subpixel_scale=3):
     H, W, C = image.shape
     return (
-        image[:, :, :, None] * np.eye(subpixel_scale)\
+        (image[:, :, :, None] * np.eye(subpixel_scale))\
             .reshape(H, W * subpixel_scale, C)
     )
 

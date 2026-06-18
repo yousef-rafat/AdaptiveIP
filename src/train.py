@@ -104,9 +104,10 @@ def train(is_video = False):
 
     model = SpectralAttenuationNet(in_ch=3)
     dataset = MirageDataset(data_path, size=256, is_video=is_video)
-    dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True)
+    dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True, num_workers=2)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model.to(device)
+    dtype = torch.float32
+    model.to(device).to(dtype)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr = 1e-5, weight_decay=0.01)
 
@@ -119,7 +120,7 @@ def train(is_video = False):
                 logging.warning("Video Skipped")
                 continue
 
-            output = forward_pass(noisy_img, clean_img, model, device, call_loss=True)
+            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True)
             loss = output.loss
 
             loss.backward()
@@ -130,3 +131,6 @@ def train(is_video = False):
                 print(f"Step: {i}, Loss: {i}", flush=True)
 
     save_file(model.state_dict(), "model.safetensors")
+
+if __name__ == "__main__":
+    train()
