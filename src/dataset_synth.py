@@ -16,7 +16,7 @@ def extract_video_av(path):
         frames.append(frame.to_ndarray(format="rgb24"))
 
     container.close()
-    return torch.from_numpy(np.stack(frames))
+    return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
@@ -54,7 +54,7 @@ class MirageDataset(torch.utils.data.Dataset):
             else:
                 img = img.resize((self.size, self.size), Image.Resampling.LANCZOS)
 
-            return torch.from_numpy(np.array(img).astype(np.float32) / 255.0).permute(2, 0, 1)
+            return np.array(img).astype(np.float32) / 255.0
         
     def _load_and_crop_video(self, path, crop=False):
         vid = extract_video_av(path)
@@ -74,13 +74,13 @@ class MirageDataset(torch.utils.data.Dataset):
             vid = vid[:, y : y + self.size, x : x + self.size, :]
         else:
             vid = torch.nn.functional.interpolate(
-                vid.permute(0, 3, 1, 2), 
+                torch.from_numpy(vid).permute(0, 3, 1, 2), 
                 size=(self.size, self.size), 
                 mode='bilinear', 
                 align_corners=False
             ).permute(0, 2, 3, 1) 
 
-        return vid.permute(0, 3, 1, 2)
+        return vid
     
     def __getitem__(self, idx):
 
@@ -90,7 +90,8 @@ class MirageDataset(torch.utils.data.Dataset):
             if img is None:
                 return None, None
         else:
-            img = self._load_and_crop(path, crop=True).unsqueeze(0)
+            img = self._load_and_crop(path, crop=True)
+            img = np.expand_dims(img, axis=0)
 
         no_moire_percentage = np.random.uniform(0.0, 1.0)
 
@@ -98,12 +99,12 @@ class MirageDataset(torch.utils.data.Dataset):
             noise = torch.stack(
                 [
                     synthesize_physical_moire(
-                        frame.permute(1, 2, 0).numpy(), blur_sigma=np.random.uniform(0.6, 1.0)
+                        frame, blur_sigma=np.random.uniform(0.6, 1.0)
                     )
                     for frame in img
                 ]
             )
         else:
-            noise = img.clone()
+            noise = torch.from_numpy(img.copy()).permute(0, 3, 1, 2)
 
         return img, noise

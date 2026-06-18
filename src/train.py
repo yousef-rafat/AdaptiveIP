@@ -47,7 +47,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
     moire_fft_img = fft2(moire_batch)
 
     # normalize using the log norm because of using log polar (min-max)
-    mag_from_moire = torch.log(torch.abs(moire_fft_img))
+    mag_from_moire = torch.log(torch.abs(moire_fft_img) + 1e-8)
     min_mag = mag_from_moire.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1)
     max_mag = mag_from_moire.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1)
 
@@ -104,7 +104,7 @@ def train(is_video = False):
 
     model = SpectralAttenuationNet(in_ch=3)
     dataset = MirageDataset(data_path, size=256, is_video=is_video)
-    dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True, num_workers=2)
+    dataset = torch.utils.data.DataLoader(dataset, batch_size=256, pin_memory=True, num_workers=2)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float32
     model.to(device).to(dtype)
