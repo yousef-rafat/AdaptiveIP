@@ -128,7 +128,7 @@ def train(is_video = False):
             optimizer.zero_grad()
 
             if (i % 20) == 0:
-                print(f"Step: {i}, Loss: {i}", flush=True)
+                print(f"Step: {i}, Loss: {loss.detach().item()}", flush=True)
 
     save_file(model.state_dict(), "model.safetensors")
 
