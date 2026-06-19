@@ -164,6 +164,11 @@ def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_si
     img = create_subpixel_space(image, subpixel_scale)
     img = apply_camera_sampling(img, sensor_pitch, blur_sigma)
 
+    # restore the light loss from the subpixel space (using original image brightness)
+    current_mean = img.mean()
+    if current_mean > 1e-6:
+        img = img * (image.mean() / current_mean)
+
     # add noise for regularization and for simulating camera sensor noise
     normal_noise = np.random.normal(0, noise_sigma, img.shape)
     img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
