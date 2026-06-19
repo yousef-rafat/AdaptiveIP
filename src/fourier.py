@@ -86,7 +86,7 @@ class IRRSmoother:
     def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
         self.alpha = alpha
         self.motion_threshold = motion_threshold
-        self.deivce = device
+        self.device = device
         self.predicted_mask = None
         self.previous_image = None
     def __call__(self, current_image, current_mask):

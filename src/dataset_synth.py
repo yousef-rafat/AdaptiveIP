@@ -107,4 +107,5 @@ class MirageDataset(torch.utils.data.Dataset):
         else:
             noise = torch.from_numpy(img.copy()).permute(0, 3, 1, 2)
 
+        img = torch.from_numpy(img).permute(0, 3, 1, 2)
         return img, noise
