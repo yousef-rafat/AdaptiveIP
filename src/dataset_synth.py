@@ -54,11 +54,12 @@ class MirageDataset(torch.utils.data.Dataset):
                 else:
                     x, y = dims
 
+                dims = (x, y)
                 img = img.crop((x, y, x + self.size, y + self.size))
             else:
                 img = img.resize((self.size, self.size), Image.Resampling.LANCZOS)
 
-            return np.array(img).astype(np.float32) / 255.0, (x, y)
+            return np.array(img).astype(np.float32) / 255.0, dims
         
     def _load_and_crop_video(self, path, crop=False, dims=None):
         vid = extract_video_av(path)
@@ -78,6 +79,8 @@ class MirageDataset(torch.utils.data.Dataset):
                 x = np.random.randint(0, W - self.size + 1)
             else:
                 x, y = dims
+
+            dims = (x, y)
             vid = vid[:, y : y + self.size, x : x + self.size, :]
         else:
             vid = torch.nn.functional.interpolate(
@@ -87,7 +90,7 @@ class MirageDataset(torch.utils.data.Dataset):
                 align_corners=False
             ).permute(0, 2, 3, 1) 
 
-        return vid, (x, y)
+        return vid, dims
     
     def handle_data(self, idx, dims=None, crop=False):
         path = self.file_paths[idx]
@@ -128,6 +131,9 @@ class MirageDataset(torch.utils.data.Dataset):
 # dataset that contains real images with moire and non-moire
 class NormalDataset(MirageDataset):
     def __getitem__(self, idx):
+
+        if (len(self.file_paths) - 1) < (idx + 1):
+            return None, None
 
         # check for if file have 0000 == 0000 (same number)
         if (

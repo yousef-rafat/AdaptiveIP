@@ -1,7 +1,6 @@
 import os
 import torch
 import tarfile
-import logging
 import urllib.request
 import torch.nn.functional as F
 from dataclasses import dataclass
@@ -16,13 +15,16 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 
-def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01):
+def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01, is_video=False):
     # spectral loss in freq domain:
     # F_moire * H_mask - F_clean
-    loss = F.l1_loss(torch.view_as_real(restored_fft), torch.view_as_real(clean_fft))
+    restored_fft = torch.log1p(torch.abs(restored_fft))
+    clean_fft = torch.log1p(torch.abs(clean_fft))
+
+    loss = F.l1_loss(restored_fft, clean_fft)
     
     loss_temp = 0.0
-    if H_mask.size(1) > 1: # if temporal exists:
+    if is_video:
         current_mask = H_mask[:, 1:] # frames: [1, 2]
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
         loss_temp = F.l1_loss(current_mask, prev_mask)
@@ -95,6 +97,9 @@ def download_imagenet(dest_dir="./data"):
         
     return os.path.join(extracted_path, "train")
 
+def collate_fn(batch):
+    batch = [sample for sample in batch if sample[0] is not None]
+    return torch.utils.data.default_collate(batch)
 
 def train(is_video = False):
 
@@ -104,12 +109,12 @@ def train(is_video = False):
 
     model = SpectralAttenuationNet(in_ch=3)
     dataset = NormalDataset(data_path, size=256, is_video=is_video)
-    dataset = torch.utils.data.DataLoader(dataset, batch_size=256, pin_memory=True, num_workers=2)
+    dataset = torch.utils.data.DataLoader(dataset, batch_size=256, pin_memory=True, num_workers=2, collate_fn=collate_fn)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float32
     model.to(device).to(dtype)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr = 1e-5, weight_decay=0.01)
+    optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=0.01)
 
     print("started training")
     for epoch in range(1, 11):
@@ -117,7 +122,6 @@ def train(is_video = False):
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
             if clean_img is None:
-                logging.warning("Batch Skipped")
                 continue
 
             output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True)
