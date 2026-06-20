@@ -56,8 +56,6 @@ class MirageDataset(torch.utils.data.Dataset):
 
                 dims = (x, y)
                 img = img.crop((x, y, x + self.size, y + self.size))
-            else:
-                img = img.resize((self.size, self.size), Image.Resampling.LANCZOS)
 
             return np.array(img).astype(np.float32) / 255.0, dims
         
@@ -82,13 +80,6 @@ class MirageDataset(torch.utils.data.Dataset):
 
             dims = (x, y)
             vid = vid[:, y : y + self.size, x : x + self.size, :]
-        else:
-            vid = torch.nn.functional.interpolate(
-                torch.from_numpy(vid).permute(0, 3, 1, 2), 
-                size=(self.size, self.size), 
-                mode='bilinear', 
-                align_corners=False
-            ).permute(0, 2, 3, 1) 
 
         return vid, dims
     

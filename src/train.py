@@ -105,16 +105,16 @@ def train(is_video = False):
 
     # TODO: Figure data path for video
     if not is_video:
-        data_path = download_imagenet()
+        data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
 
-    model = SpectralAttenuationNet(in_ch=3)
+    model = SpectralAttenuationNet(in_ch=3, base_ch=32)
     dataset = NormalDataset(data_path, size=256, is_video=is_video)
-    dataset = torch.utils.data.DataLoader(dataset, batch_size=256, pin_memory=True, num_workers=2, collate_fn=collate_fn)
+    dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True, num_workers=2, collate_fn=collate_fn)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float32
     model.to(device).to(dtype)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=0.01)
+    optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-4)
 
     print("started training")
     for epoch in range(1, 11):
@@ -131,7 +131,7 @@ def train(is_video = False):
             optimizer.step()
             optimizer.zero_grad()
 
-            if (i % 20) == 0:
+            if (i % 250) == 0:
                 print(f"Step: {i}, Loss: {loss.detach().item()}", flush=True)
 
     save_file(model.state_dict(), "model.safetensors")
