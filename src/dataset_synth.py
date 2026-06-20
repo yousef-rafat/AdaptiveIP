@@ -89,14 +89,14 @@ class MirageDataset(torch.utils.data.Dataset):
 
         return vid, (x, y)
     
-    def handle_data(self, idx, dims=None):
+    def handle_data(self, idx, dims=None, crop=False):
         path = self.file_paths[idx]
         if self.is_video:
-            img, dims = self._load_and_crop_video(path, crop=True, dims=dims)
+            img, dims = self._load_and_crop_video(path, crop=crop, dims=dims)
             if img is None:
                 return None, None
         else:
-            img, dims = self._load_and_crop(path, crop=True, dims=dims)
+            img, dims = self._load_and_crop(path, crop=crop, dims=dims)
             img = np.expand_dims(img, axis=0)
         return img, dims
 
