@@ -21,10 +21,12 @@ class SpectralAttenuationNet(nn.Module):
     def __init__(self, in_ch=3, base_ch=16):
         super().__init__()
         
-        self.conv1 = ConvBlock(in_ch, base_ch, stride=1, dilation=1, padding=1)
-        self.conv2 = ConvBlock(base_ch, base_ch, stride=1, dilation=2, padding=2)
-        self.conv3 = ConvBlock(base_ch, base_ch, stride=1, dilation=4, padding=4)
-        self.conv4 = ConvBlock(base_ch, base_ch, stride=1, dilation=1, padding=1)
+        self.conv1 = ConvBlock(in_ch, base_ch, dilation=1, padding=1)
+        self.conv2 = ConvBlock(base_ch, base_ch, dilation=2, padding=2)
+        self.conv3 = ConvBlock(base_ch, base_ch, dilation=4, padding=4)
+        self.conv4 = ConvBlock(base_ch, base_ch, dilation=8, padding=8)
+        self.conv5 = ConvBlock(base_ch, base_ch, dilation=16, padding=16)
+        self.conv6 = ConvBlock(base_ch, base_ch, dilation=1, padding=1)
         
         self.out_conv = nn.Conv2d(base_ch, 1, kernel_size=3, padding=1)
         self.out = nn.Sigmoid()
@@ -40,12 +42,17 @@ class SpectralAttenuationNet(nn.Module):
             elif isinstance(m, nn.GroupNorm):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
-                
+    
+    def count_parameters(self):
+        return sum(param.numel() for param in self.parameters())
+
     def forward(self, x):
         x = self.conv1(x)
         x = self.conv2(x)
         x = self.conv3(x)
         x = self.conv4(x)
+        x = self.conv5(x)
+        x = self.conv6(x)
         
         H_raw = self.out(self.out_conv(x))
         

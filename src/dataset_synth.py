@@ -1,6 +1,8 @@
+import io
 import av
 import os
 import glob
+import lmdb
 import torch
 import logging
 import numpy as np
@@ -19,12 +21,14 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, lmdb_path = "./cache_dir"):
         self.dir = dir
         self.size = size
         self.is_video = is_video
         self.seq_len = seq_len
         self.no_moire_percentage = no_moire_percentage
+        self.lmdb_path = lmdb_path
+        self.env = None # lazy init lmdb
 
         def _handle_dir_or_file(d):
             if os.path.isdir(d):
@@ -38,28 +42,51 @@ class MirageDataset(torch.utils.data.Dataset):
             for file_path in _handle_dir_or_file(d)
         ])
 
+        # build the lmdb by caching the files in the lmdb database
+        if self.lmdb_path is not None:
+            if not os.path.exists(lmdb_path):
+                os.makedirs(lmdb_path, exist_ok=True)
+
+            env = lmdb.open(self.lmdb_path, map_size = 1 << 40)
+            with env.begin(write=True) as txn:
+                for path in self.file_paths:
+                    with open(path, "rb") as f:
+                        txn.put(path.encode(), f.read())
+            env.close()
+
     def __len__(self):
         return len(self.file_paths)
     
+    def _get_env(self):
+        if self.env is None:
+            self.env = lmdb.open(self.lmdb_path, readonly=True, lock=False, readahead=False, meminit=False)
+        return self.env
+    
     def _load_and_crop(self, path, crop=False, dims = None):
         # loads and randomly crops the images if crop=True
-        with Image.open(path) as img:
-            img = img.convert("RGB") 
-            w, h = img.size
+        if self.lmdb_path is not None:
+            with self._get_env().begin(write=False) as txn:
+                raw = txn.get(path.encode())
+            img = Image.open(io.BytesIO(raw))
+        else:
+            img = Image.open(path)
 
-            if w >= self.size and h >= self.size and crop:
-                if dims is None:
-                    x = np.random.randint(0, w - self.size + 1)
-                    y = np.random.randint(0, h - self.size + 1)
-                else:
-                    x, y = dims
+        img = img.convert("RGB") 
+        w, h = img.size
+        if w >= self.size and h >= self.size and crop:
+            if dims is None:
+                x = np.random.randint(0, w - self.size + 1)
+                y = np.random.randint(0, h - self.size + 1)
+            else:
+                x, y = dims
 
-                dims = (x, y)
-                img = img.crop((x, y, x + self.size, y + self.size))
+            dims = (x, y)
+            img = img.crop((x, y, x + self.size, y + self.size))
 
-            return np.array(img).astype(np.float32) / 255.0, dims
+        return np.array(img).astype(np.float32) / 255.0, dims
         
     def _load_and_crop_video(self, path, crop=False, dims=None):
+        # TODO: update video with lmdb database handling code
         vid = extract_video_av(path)
         vid = vid.float() / 255.0
 
