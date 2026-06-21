@@ -2,6 +2,7 @@ import os
 import torch
 import tarfile
 import urllib.request
+import matplotlib.pyplot as plt
 import torch.nn.functional as F
 from dataclasses import dataclass
 from safetensors.torch import save_file
@@ -101,6 +102,23 @@ def collate_fn(batch):
     batch = [sample for sample in batch if sample[0] is not None]
     return torch.utils.data.default_collate(batch)
 
+def plot_final_results(cleaned_img, original_img, noisy_img):
+    ax, fig = plt.subplots(1, 3)
+
+    ax[0].imshow(cleaned_img[0].squeeze().permute(1, 2, 0).numpy())
+    ax[1].imshow(original_img[0].squeeze().permute(1, 2, 0).numpy())
+    ax[2].imshow(noisy_img[0].squeeze().permute(1, 2, 0).numpy())
+
+    ax[0].axis("off")
+    ax[1].axis("off")
+    ax[2].axis("off")
+
+    ax[0].set_title("Cleaned Image")
+    ax[1].set_title("Original Clean Image")
+    ax[2].set_title("Noisy Image")
+
+    plt.show()
+
 def train(is_video = False):
 
     # TODO: Figure data path for video
@@ -113,9 +131,9 @@ def train(is_video = False):
     dataset = NormalDataset(data_path, size=1024, is_video=is_video)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
 
-    dataset_args = {"batch_size":64, "pin_memory":True, "num_workers":4, "collate_fn":collate_fn}
-    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, shuffle=True)
-    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, shuffle=False)
+    dataset_args = {"pin_memory":True, "num_workers":4, "collate_fn":collate_fn}
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 64)
+    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16)
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float32
@@ -126,9 +144,10 @@ def train(is_video = False):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
 
     num_of_vals = 100
+    noop_val_loss = 0
 
     print("started training")
-    for epoch in range(1, num_epochs):
+    for epoch in range(1, num_epochs + 1):
         print(f"Epoch: {epoch}")
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
@@ -152,14 +171,24 @@ def train(is_video = False):
         with torch.no_grad():
             for i, (clean_img, noisy_img) in enumerate(val_dataset):
 
+                if clean_img is None:
+                    continue
+
                 output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
                 cleaned_img = output.clean_img
 
-                val_loss += F.l1_loss(cleaned_img.real, clean_img.to(device=device, dtype=dtype)).item()
+                val_loss += F.l1_loss(cleaned_img.real, clean_img.squeeze(1).to(device=device, dtype=dtype)).item()
+
+                if noop_val_loss == 0:
+                    noop_val_loss += F.l1_loss(noisy_img.to(device), clean_img.to(device)).item()
+
                 if i == num_of_vals:
-                    print(f"Val Loss: {val_loss / num_of_vals}", flush=True)
                     break
+            # no-op is a baseline
+            print(f"Val Loss: {val_loss / num_of_vals}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
         model.train()
+
+    plot_final_results(cleaned_img, clean_img, noisy_img)
     save_file(model.state_dict(), "model.safetensors")
 
 if __name__ == "__main__":
