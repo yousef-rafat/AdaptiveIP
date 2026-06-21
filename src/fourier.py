@@ -26,7 +26,7 @@ def ifft2(img):
 
 
 # we use r_min in log polar functions to avoid log(0)
-def to_log_polar(fft_mag, n_r=64, n_theta=64, r_min=1.0):
+def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707):
     """
         Create Polar Coords -> Convert Them to Cartesian -> Normalize Them ->
         then use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
@@ -35,8 +35,7 @@ def to_log_polar(fft_mag, n_r=64, n_theta=64, r_min=1.0):
     device = fft_mag.device
 
     # get the log polar coords
-    r_max = np.sqrt((H / 2.0) ** 2 +  (W / 2.0) ** 2)
-    log_r = torch.linspace(np.log(r_min), np.log(r_max), n_r, device=device)
+    log_r = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
     theta = torch.linspace(0, 2 * torch.pi, n_theta, device=device)
 
     # return them back to cartesian and normalize to [-1, 1]
@@ -55,13 +54,11 @@ def to_log_polar(fft_mag, n_r=64, n_theta=64, r_min=1.0):
     return F.grid_sample(fft_mag, grid.to(fft_mag.dtype), "bilinear", padding_mode="zeros", align_corners=False)
 
 
-def from_log_polar(log_mask, image_shape, r_min = 1.0):
+def from_log_polar(log_mask, image_shape, f_min = 1/3840, f_max=0.707):
     device = log_mask.device
-    B, C, n_r, n_theta = log_mask.shape
+    B = log_mask.shape[0]
     H, W = image_shape
 
-    # get rmax and put the H and W into a grid
-    r_max = np.sqrt((H / 2.0) ** 2 +  (W / 2.0) ** 2)
     Y, X = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing = 'ij')
 
     # center the grid because the zero-frequency dc components are in the middle
@@ -73,8 +70,8 @@ def from_log_polar(log_mask, image_shape, r_min = 1.0):
     # [-pi, pi] to [0, 2*pi] to match the rest of the codebase
     theta = torch.atan2(Y_center, X_center) % (2 * torch.pi)
 
-    log_r = torch.log(torch.clamp(r, min=r_min))
-    r_norm = 2.0 * (log_r - np.log(r_min)) / (np.log(r_max) - np.log(r_min)) - 1.0
+    log_r = torch.log(torch.clamp(r, min=f_min))
+    r_norm = 2.0 * (log_r - np.log(f_min)) / (np.log(f_max) - np.log(f_min)) - 1.0
     theta_norm = (theta / torch.pi) - 1.0
 
     grid = torch.stack([theta_norm, r_norm], dim = -1)

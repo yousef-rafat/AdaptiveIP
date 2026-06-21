@@ -49,7 +49,7 @@ class SpectralAttenuationNet(nn.Module):
         
         H_raw = self.out(self.out_conv(x))
         
-        H_sym = torch.roll(H_raw, shifts=32, dims=2)
+        H_sym = torch.roll(H_raw, shifts=32, dims=3)
         H = 0.5 * (H_raw + H_sym)
         
         return H

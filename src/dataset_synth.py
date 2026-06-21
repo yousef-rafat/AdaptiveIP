@@ -133,8 +133,8 @@ class NormalDataset(MirageDataset):
         ):
             return None, None
         
-        img, dims = self.handle_data(idx)
-        noise, _ = self.handle_data(idx + 1, dims)
+        img, dims = self.handle_data(idx, crop=True)
+        noise, _ = self.handle_data(idx + 1, dims, crop=True)
     
         if img is None:
             return None, None

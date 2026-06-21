@@ -31,7 +31,7 @@ def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01,
 
     return loss + (loss_temp * alpha_temporal)
 
-def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
+def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_video=False):
     """
     Fourier -> normalization -> log polar -> model -> cartesian -> protect low freq -> loss_fn
     """
@@ -75,7 +75,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True):
 
     loss = None
     if call_loss:
-        loss = mirage_loss_function(fft_img_updated, fft_clean_img, attentuation_mask.view(*moire_batch.shape))
+        loss = mirage_loss_function(fft_img_updated, fft_clean_img, attentuation_mask.view(*moire_batch.shape), is_video=is_video)
 
     return MirageReturn(clean_img=img_updated, loss=loss)
 
@@ -106,25 +106,36 @@ def train(is_video = False):
     # TODO: Figure data path for video
     if not is_video:
         data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
+        val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
     model = SpectralAttenuationNet(in_ch=3, base_ch=32)
-    dataset = NormalDataset(data_path, size=256, is_video=is_video)
-    dataset = torch.utils.data.DataLoader(dataset, batch_size=16, pin_memory=True, num_workers=2, collate_fn=collate_fn)
+
+    dataset = NormalDataset(data_path, size=1024, is_video=is_video)
+    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
+
+    dataset_args = {"batch_size":64, "pin_memory":True, "num_workers":4, "collate_fn":collate_fn}
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, shuffle=True)
+    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, shuffle=False)
+    
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float32
     model.to(device).to(dtype)
 
+    num_epochs = 5
     optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
+
+    num_of_vals = 100
 
     print("started training")
-    for epoch in range(1, 11):
+    for epoch in range(1, num_epochs):
         print(f"Epoch: {epoch}")
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
             if clean_img is None:
                 continue
 
-            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True)
+            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
             loss = output.loss
 
             loss.backward()
@@ -133,7 +144,22 @@ def train(is_video = False):
 
             if (i % 250) == 0:
                 print(f"Step: {i}, Loss: {loss.detach().item()}", flush=True)
+        
+        scheduler.step()
 
+        val_loss = 0
+        model.eval()
+        with torch.no_grad():
+            for i, (clean_img, noisy_img) in enumerate(val_dataset):
+
+                output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
+                cleaned_img = output.clean_img
+
+                val_loss += F.l1_loss(cleaned_img.real, clean_img.to(device=device, dtype=dtype)).item()
+                if i == num_of_vals:
+                    print(f"Val Loss: {val_loss / num_of_vals}", flush=True)
+                    break
+        model.train()
     save_file(model.state_dict(), "model.safetensors")
 
 if __name__ == "__main__":
