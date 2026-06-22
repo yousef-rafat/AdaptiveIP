@@ -54,6 +54,9 @@ class MirageDataset(torch.utils.data.Dataset):
                         txn.put(path.encode(), f.read())
             env.close()
 
+        iterator = iter(self.file_paths)
+        self.file_paths = list(zip(iterator, iterator))
+
     def __len__(self):
         return len(self.file_paths)
     
@@ -111,19 +114,21 @@ class MirageDataset(torch.utils.data.Dataset):
         return vid, dims
     
     def handle_data(self, idx, dims=None, crop=False):
-        path = self.file_paths[idx]
+        path1, path2 = self.file_paths[idx]
         if self.is_video:
-            img, dims = self._load_and_crop_video(path, crop=crop, dims=dims)
+            img, dims = self._load_and_crop_video(path1, crop=crop, dims=dims)
+            img2, _ = self._load_and_crop_video(path2, crop=crop, dims=dims)
             if img is None:
                 return None, None
         else:
-            img, dims = self._load_and_crop(path, crop=crop, dims=dims)
-            img = np.expand_dims(img, axis=0)
-        return img, dims
+            img, dims = self._load_and_crop(path1, crop=crop, dims=dims)
+            img2, _ = self._load_and_crop(path2, crop=crop, dims=dims)
+            img, img2 = np.expand_dims(img, axis=0), np.expand_dims(img2, axis=0)
+        return img, img2
 
 
     def __getitem__(self, idx):
-
+        # NOTE: outdated code
         img = self.handle_data(idx)
 
         if img is None:
@@ -150,19 +155,7 @@ class MirageDataset(torch.utils.data.Dataset):
 class NormalDataset(MirageDataset):
     def __getitem__(self, idx):
 
-        if (len(self.file_paths) - 1) < (idx + 1):
-            return None, None
-
-        # check for if file have 0000 == 0000 (same number)
-        if (
-            self.file_paths[idx].split("/")[-1].split("_")[0] 
-            != self.file_paths[idx + 1].split("/")[-1].split("_")[0]
-        ):
-            return None, None
-        
-        img, dims = self.handle_data(idx, crop=True)
-        noise, _ = self.handle_data(idx + 1, dims, crop=True)
-    
+        img, noise = self.handle_data(idx, crop=True)
         if img is None:
             return None, None
 

@@ -133,7 +133,7 @@ def train(is_video = False):
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
 
     dataset_args = {"pin_memory":True, "num_workers":4, "collate_fn":collate_fn}
-    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 64)
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 64, shuffle=True)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16)
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
