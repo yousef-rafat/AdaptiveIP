@@ -103,7 +103,7 @@ def collate_fn(batch):
     return torch.utils.data.default_collate(batch)
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
-    fig, ax = plt.subplots(1, 3)
+    fig, ax = plt.subplots(1, 3, figsize=(18, 6))
     cleaned_img = torch.clip(cleaned_img, 0, 1)
 
     ax[0].imshow(cleaned_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())

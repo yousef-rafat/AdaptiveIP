@@ -1,12 +1,10 @@
-import io
 import av
 import os
 import glob
-import lmdb
 import torch
 import logging
 import numpy as np
-from PIL import Image
+import turbojpeg
 from fourier import synthesize_physical_moire
 
 def extract_video_av(path):
@@ -21,14 +19,13 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, lmdb_path = "./cache_dir"):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
         self.dir = dir
         self.size = size
         self.is_video = is_video
         self.seq_len = seq_len
         self.no_moire_percentage = no_moire_percentage
-        self.lmdb_path = lmdb_path
-        self.env = None # lazy init lmdb
+        self._turbo = None
 
         def _handle_dir_or_file(d):
             if os.path.isdir(d):
@@ -42,54 +39,39 @@ class MirageDataset(torch.utils.data.Dataset):
             for file_path in _handle_dir_or_file(d)
         ])
 
-        # build the lmdb by caching the files in the lmdb database
-        if self.lmdb_path is not None:
-            if not os.path.exists(lmdb_path):
-                os.makedirs(lmdb_path, exist_ok=True)
-
-            env = lmdb.open(self.lmdb_path, map_size = 1 << 40)
-            with env.begin(write=True) as txn:
-                for path in self.file_paths:
-                    with open(path, "rb") as f:
-                        txn.put(path.encode(), f.read())
-            env.close()
-
         iterator = iter(self.file_paths)
         self.file_paths = list(zip(iterator, iterator))
 
     def __len__(self):
         return len(self.file_paths)
-    
-    def _get_env(self):
-        if self.env is None:
-            self.env = lmdb.open(self.lmdb_path, readonly=True, lock=False, readahead=False, meminit=False)
-        return self.env
-    
-    def _load_and_crop(self, path, crop=False, dims = None):
-        # loads and randomly crops the images if crop=True
-        if self.lmdb_path is not None:
-            with self._get_env().begin(write=False) as txn:
-                raw = txn.get(path.encode())
-            img = Image.open(io.BytesIO(raw))
-        else:
-            img = Image.open(path)
 
-        img = img.convert("RGB") 
-        w, h = img.size
+    def _get_turbo(self):
+        if not hasattr(self, '_turbo') or self._turbo is None:
+            self._turbo = turbojpeg.TurboJPEG()
+        return self._turbo
+
+    def _load_and_crop(self, path, crop=False, dims = None):
+        with open(path, "rb") as f:
+            img = f.read()
+
+        turbo_jpeg = self._get_turbo()
+        w, h, _, _ = turbo_jpeg.decode_header(img)
         if w >= self.size and h >= self.size and crop:
             if dims is None:
-                x = np.random.randint(0, w - self.size + 1)
-                y = np.random.randint(0, h - self.size + 1)
+                MCU = 16
+                x = np.random.randint(0, (w - self.size) // MCU) * MCU
+                y = np.random.randint(0, (h - self.size) // MCU) * MCU
             else:
                 x, y = dims
 
+            img = turbo_jpeg.crop(img, x, y, self.size, self.size)
             dims = (x, y)
-            img = img.crop((x, y, x + self.size, y + self.size))
+
+        img = turbo_jpeg.decode(img, pixel_format=turbojpeg.TJPF_RGB)
 
         return np.array(img).astype(np.float32) / 255.0, dims
         
     def _load_and_crop_video(self, path, crop=False, dims=None):
-        # TODO: update video with lmdb database handling code
         vid = extract_video_av(path)
         vid = vid.float() / 255.0
 
