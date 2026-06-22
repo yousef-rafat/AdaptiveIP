@@ -25,33 +25,70 @@ def ifft2(img):
     return f.real
 
 
+_local_fourier_cache = {}
+def get_log_polar_grid(H, W, f_min, f_max, n_r, n_theta, device):
+    """
+        Create Polar Coords -> Convert Them to Cartesian -> Normalize Them -> Grid Sample
+    """
+    if "polar_grid" not in _local_fourier_cache:
+        min_dim = min(H, W) # should be a square image anyway
+
+        # get the log polar coords
+        log_r = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
+        # to avoid 0, 2pi representing the same angle (reduantant)
+        theta = torch.linspace(0, 2 * torch.pi * (1 - (1 / n_theta)), n_theta, device=device)
+
+        # return them back to cartesian and normalize to [-1, 1]
+        R, T = torch.meshgrid(log_r, theta, indexing = 'ij')
+        r_polar = torch.exp(R) * min_dim
+        x = r_polar * torch.cos(T) + (W / 2.0)
+        y = r_polar * torch.sin(T) + (H / 2.0)
+
+        x_norm = (2.0 * x / (W - 1)) - 1.0
+        y_norm = (2.0 * y / (H - 1)) - 1.0
+
+        # sampling of the grid
+        grid = torch.stack([x_norm, y_norm], dim = -1)
+        _local_fourier_cache["polar_grid"] = grid
+    else:
+        grid = _local_fourier_cache["polar_grid"]
+    return grid
+
+def get_inverse_log_polar_grid(H, W, f_min, f_max, device):
+    if "inverse_grid" not in _local_fourier_cache:
+        min_dim = min(H, W)
+
+        Y, X = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing = 'ij')
+
+        # center the grid because the zero-frequency dc components are in the middle
+        # because of the fft shift we did
+        Y_center = Y - (H / 2.0)
+        X_center = X - (W / 2.0)
+
+        r = torch.sqrt(Y_center ** 2 + X_center ** 2)
+        # [-pi, pi] to [0, 2*pi] to match the rest of the codebase
+        theta = torch.atan2(Y_center, X_center) % (2 * torch.pi)
+
+        log_r = torch.log(torch.clamp(r / min_dim, min=f_min))
+        r_norm = 2.0 * (log_r - np.log(f_min)) / (np.log(f_max) - np.log(f_min)) - 1.0
+        r_norm = torch.clamp(r_norm, min=-1.0, max=1.0)
+
+        theta_norm = (theta / torch.pi) - 1.0
+
+        grid = torch.stack([theta_norm, r_norm], dim = -1)
+        _local_fourier_cache["inverse_grid"] = grid
+    else:
+        grid = _local_fourier_cache["inverse_grid"]
+    return grid
+
 def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707):
-    """
-        Create Polar Coords -> Convert Them to Cartesian -> Normalize Them ->
-        then use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
-    """
     B, _, H, W = fft_mag.shape
     device = fft_mag.device
-    min_dim = min(H, W) # should be a square image anyway
 
-    # get the log polar coords
-    log_r = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
-    # to avoid 0, 2pi representing the same angle (reduantant)
-    theta = torch.linspace(0, 2 * torch.pi * (1 - (1 / n_theta)), n_theta, device=device)
+    grid = get_log_polar_grid(H, W, f_min, f_max, n_r, n_theta, device)
 
-    # return them back to cartesian and normalize to [-1, 1]
-    R, T = torch.meshgrid(log_r, theta, indexing = 'ij')
-    r_polar = torch.exp(R) * min_dim
-    x = r_polar * torch.cos(T) + (W / 2.0)
-    y = r_polar * torch.sin(T) + (H / 2.0)
-
-    x_norm = (2.0 * x / (W - 1)) - 1.0
-    y_norm = (2.0 * y / (H - 1)) - 1.0
-
-    # sampling of the grid
-    grid = torch.stack([x_norm, y_norm], dim = -1)
+    # use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
-
     return F.grid_sample(fft_mag, grid.to(fft_mag.dtype), "bilinear", padding_mode="zeros", align_corners=False)
 
 
@@ -59,28 +96,10 @@ def from_log_polar(log_mask, image_shape, f_min = 1/3840, f_max=0.707):
     device = log_mask.device
     B = log_mask.shape[0]
     H, W = image_shape
-    min_dim = min(H, W)
 
-    Y, X = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing = 'ij')
+    grid = get_inverse_log_polar_grid(H, W, f_min, f_max, device)
 
-    # center the grid because the zero-frequency dc components are in the middle
-    # because of the fft shift we did
-    Y_center = Y - (H / 2.0)
-    X_center = X - (W / 2.0)
-
-    r = torch.sqrt(Y_center ** 2 + X_center ** 2)
-    # [-pi, pi] to [0, 2*pi] to match the rest of the codebase
-    theta = torch.atan2(Y_center, X_center) % (2 * torch.pi)
-
-    log_r = torch.log(torch.clamp(r / min_dim, min=f_min))
-    r_norm = 2.0 * (log_r - np.log(f_min)) / (np.log(f_max) - np.log(f_min)) - 1.0
-    r_norm = torch.clamp(r_norm, min=-1.0, max=1.0)
-
-    theta_norm = (theta / torch.pi) - 1.0
-
-    grid = torch.stack([theta_norm, r_norm], dim = -1)
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
-
     return F.grid_sample(log_mask, grid.to(log_mask.dtype), "bilinear", padding_mode="zeros", align_corners=False)
 
 class IRRSmoother:

@@ -32,6 +32,21 @@ def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01,
 
     return loss + (loss_temp * alpha_temporal)
 
+_cache = {}
+
+# protect the dc and low frequencies are moire live in the mid-to-high frequencies
+def get_dc_mask(H, W, device):
+    if "dc_mask" not in _cache:
+        ys = torch.linspace(-1, 1, H, device=device)
+        xs = torch.linspace(-1, 1, W, device=device)
+        yy, xx = torch.meshgrid(ys, xs, indexing='ij')
+        pixel_space_r = torch.sqrt((xx * W/2) ** 2 + (yy * H/2) ** 2).unsqueeze(0).unsqueeze(0)
+         # could increase to 12?
+        _cache["dc_mask"] = pixel_space_r
+    else:
+        pixel_space_r = _cache["dc_mask"]
+    return pixel_space_r
+
 def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_video=False):
     """
     Fourier -> normalization -> log polar -> model -> cartesian -> protect low freq -> loss_fn
@@ -60,14 +75,10 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     attentuation_mask = model(moire_fft_mag)
     returned_mask = from_log_polar(attentuation_mask, image_shape=(H, W))
 
-    # protect the dc and low frequencies are moire live in the mid-to-high frequencies
-    ys = torch.linspace(-1, 1, H, device=device)
-    xs = torch.linspace(-1, 1, W, device=device)
-    yy, xx = torch.meshgrid(ys, xs, indexing='ij')
-    pixel_space_r = torch.sqrt((xx * W/2) ** 2 + (yy * H/2) ** 2).unsqueeze(0).unsqueeze(0)
+    pixel_space_r = get_dc_mask(H, W, device)
     attentuation_mask = torch.where(
-        pixel_space_r < 8.0, torch.ones_like(returned_mask), returned_mask
-    ) # could increase to 12?
+            pixel_space_r < 8.0, torch.ones_like(returned_mask), returned_mask
+    )
 
     attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
     fft_img_updated = moire_fft_img * attentuation_mask
@@ -97,10 +108,6 @@ def download_imagenet(dest_dir="./data"):
         print("Dataset downloaded and extracted successfully.")
         
     return os.path.join(extracted_path, "train")
-
-def collate_fn(batch):
-    batch = [sample for sample in batch if sample[0] is not None]
-    return torch.utils.data.default_collate(batch)
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
     fig, ax = plt.subplots(1, 3, figsize=(18, 6))
@@ -132,8 +139,8 @@ def train(is_video = False):
     dataset = NormalDataset(data_path, size=1024, is_video=is_video)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
 
-    dataset_args = {"pin_memory":True, "num_workers":4, "collate_fn":collate_fn}
-    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 64, shuffle=True)
+    dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, shuffle=True)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16)
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -144,7 +151,7 @@ def train(is_video = False):
     optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
 
-    num_of_vals = 99
+    num_of_vals = 10
     noop_val_loss = 0
     noop_calc_done = False
 

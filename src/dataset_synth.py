@@ -3,9 +3,10 @@ import os
 import glob
 import torch
 import logging
-import numpy as np
 import turbojpeg
+import numpy as np
 from fourier import synthesize_physical_moire
+from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
 
 def extract_video_av(path):
     container = av.open(path)
@@ -67,7 +68,7 @@ class MirageDataset(torch.utils.data.Dataset):
             img = turbo_jpeg.crop(img, x, y, self.size, self.size)
             dims = (x, y)
 
-        img = turbo_jpeg.decode(img, pixel_format=turbojpeg.TJPF_RGB)
+        img = turbo_jpeg.decode(img, pixel_format=turbojpeg.TJPF_RGB, flags=TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE)
 
         return np.array(img).astype(np.float32) / 255.0, dims
         
