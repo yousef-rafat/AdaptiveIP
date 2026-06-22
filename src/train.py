@@ -127,7 +127,7 @@ def train(is_video = False):
         data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
         val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
-    model = SpectralAttenuationNet(in_ch=3, base_ch=32)
+    model = SpectralAttenuationNet(in_ch=3, base_ch=48)
 
     dataset = NormalDataset(data_path, size=1024, is_video=is_video)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
@@ -184,12 +184,12 @@ def train(is_video = False):
 
                 if not noop_calc_done:
                     noop_val_loss += F.l1_loss(noisy_img.to(device), clean_img.to(device)).item()
-                    noop_calc_done = True
 
                 if i == num_of_vals:
                     break
             # no-op is a baseline
             print(f"Val Loss: {val_loss / num_of_vals}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
+            noop_calc_done = True
         model.train()
 
     plot_final_results(cleaned_img, clean_img, noisy_img)
