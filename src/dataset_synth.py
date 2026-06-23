@@ -6,6 +6,7 @@ import logging
 import turbojpeg
 import numpy as np
 from fourier import synthesize_physical_moire
+from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
 
 def extract_video_av(path):
@@ -20,7 +21,7 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0):
         self.dir = dir
         self.size = size
         self.is_video = is_video
@@ -43,8 +44,36 @@ class MirageDataset(torch.utils.data.Dataset):
         iterator = iter(self.file_paths)
         self.file_paths = list(zip(iterator, iterator))
 
+        self._ram_cache = {}
+        self._create_ram_cache(ram_cache_gigs)
+
     def __len__(self):
         return len(self.file_paths)
+
+    def _create_ram_cache(self, ram_cache_gigs):
+        limit_ram = int((1024 ** 3) * ram_cache_gigs)
+
+        def process_single(i):
+            img, noise = self.handle_data(i, crop=True)
+            if img is None:
+                return None
+            img = (img * 255).astype(np.uint8)
+            noise = (noise * 255).astype(np.uint8)
+            return img, noise
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
+            for i, result in enumerate(executor.map(process_single, range(len(self.file_paths)))):
+                if result is None:
+                    continue
+                img, noise = result
+
+                pair_bytes = img.nbytes + noise.nbytes
+                if pair_bytes < limit_ram:
+                    self._ram_cache[f"{i}"] = (img, noise)
+                    limit_ram -= pair_bytes
+                else:
+                    break
+        print(f"ram cache created with {i} amount of pairs saved")
 
     def _get_turbo(self):
         if not hasattr(self, '_turbo') or self._turbo is None:
@@ -138,7 +167,13 @@ class MirageDataset(torch.utils.data.Dataset):
 class NormalDataset(MirageDataset):
     def __getitem__(self, idx):
 
-        img, noise = self.handle_data(idx, crop=True)
+        if f"{idx}" in self._ram_cache:
+            img, noise = self._ram_cache[f"{idx}"]
+            img = img.astype(np.float32) / 255.0
+            noise = noise.astype(np.float32) / 255.0
+        else:
+            img, noise = self.handle_data(idx, crop=True)
+
         if img is None:
             return None, None
 
