@@ -139,7 +139,7 @@ def train(is_video = False):
     ckpt_path = os.path.join("..", "model", "mirage.safetensors")
     if os.path.exists(ckpt_path):
         ckpt = load_file(ckpt_path)
-        model.load_state(ckpt)
+        model.load_state_dict(ckpt)
 
     dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 7.0)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
