@@ -17,10 +17,10 @@ class MirageReturn:
 
 
 def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01, is_video=False):
-    # spectral loss in freq domain:
-    # F_moire * H_mask - F_clean
-    restored_fft = torch.log1p(torch.abs(restored_fft))
-    clean_fft = torch.log1p(torch.abs(clean_fft))
+    # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
+    # the goal is to reach log(1) = 0
+    restored_fft = torch.log(torch.abs(restored_fft) + 1e-8)
+    clean_fft = torch.log(torch.abs(clean_fft) + 1e-8)
 
     loss = F.l1_loss(restored_fft, clean_fft)
     
