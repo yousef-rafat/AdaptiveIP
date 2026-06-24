@@ -162,6 +162,7 @@ def train(is_video = False):
     for epoch in range(1, num_epochs + 1):
         print(f"Epoch: {epoch}")
         smoothed_loss = None
+        optimizer.zero_grad()
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
             if clean_img is None:
