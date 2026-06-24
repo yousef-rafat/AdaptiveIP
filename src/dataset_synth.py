@@ -21,7 +21,7 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None):
         self.dir = dir
         self.size = size
         self.is_video = is_video
@@ -45,12 +45,13 @@ class MirageDataset(torch.utils.data.Dataset):
         self.file_paths = list(zip(iterator, iterator))
 
         self._ram_cache = {}
-        self._create_ram_cache(ram_cache_gigs)
+        only_load = only_load if only_load is not None else self.file_paths
+        self._create_ram_cache(ram_cache_gigs, only_load)
 
     def __len__(self):
         return len(self.file_paths)
 
-    def _create_ram_cache(self, ram_cache_gigs):
+    def _create_ram_cache(self, ram_cache_gigs, only_load):
         limit_ram = int((1024 ** 3) * ram_cache_gigs)
 
         def process_single(i):
@@ -62,7 +63,7 @@ class MirageDataset(torch.utils.data.Dataset):
             return img, noise
 
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-            for i, result in enumerate(executor.map(process_single, range(len(self.file_paths)))):
+            for i, result in enumerate(executor.map(process_single, range(len(only_load)))):
                 if result is None:
                     continue
                 img, noise = result

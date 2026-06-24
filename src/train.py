@@ -137,7 +137,7 @@ def train(is_video = False):
     model = SpectralAttenuationNet(in_ch=3, base_ch=48)
 
     dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 7.0)
-    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
+    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
 
     dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, shuffle=True)
@@ -155,6 +155,7 @@ def train(is_video = False):
     noop_val_loss = 0
     noop_calc_done = False
     ema_loss = 0.95
+    accum_grad = 4
 
     print("started training")
     print(f"model size: {model.count_parameters()}")
@@ -169,14 +170,18 @@ def train(is_video = False):
             output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
             loss = output.loss
 
+            loss /= accum_grad
+
             loss.backward()
-            optimizer.step()
-            optimizer.zero_grad()
+
+            if ((i + 1) % accum_grad) == 0:
+                optimizer.step()
+                optimizer.zero_grad()
 
             if smoothed_loss is None:
-                smoothed_loss = loss.detach().item()
+                smoothed_loss = loss.detach().item() * accum_grad
             else:
-                smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item()
+                smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
         
         print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f}", flush=True)
         scheduler.step()
