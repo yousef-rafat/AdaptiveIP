@@ -45,7 +45,7 @@ class MirageDataset(torch.utils.data.Dataset):
         self.file_paths = list(zip(iterator, iterator))
 
         self._ram_cache = {}
-        only_load = only_load if only_load is not None else self.file_paths
+        only_load = only_load if only_load is not None else len(self.file_paths)
         self._create_ram_cache(ram_cache_gigs, only_load)
 
     def __len__(self):
@@ -63,7 +63,7 @@ class MirageDataset(torch.utils.data.Dataset):
             return img, noise
 
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-            for i, result in enumerate(executor.map(process_single, range(len(only_load)))):
+            for i, result in enumerate(executor.map(process_single, range(only_load))):
                 if result is None:
                     continue
                 img, noise = result
