@@ -136,7 +136,7 @@ def train(is_video = False):
 
     model = SpectralAttenuationNet(in_ch=3, base_ch=48)
 
-    dataset = NormalDataset(data_path, size=1024, is_video=is_video)
+    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 7.0)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video)
 
     dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
@@ -154,11 +154,13 @@ def train(is_video = False):
     num_of_vals = 10
     noop_val_loss = 0
     noop_calc_done = False
+    ema_loss = 0.95
 
     print("started training")
     print(f"model size: {model.count_parameters()}")
     for epoch in range(1, num_epochs + 1):
         print(f"Epoch: {epoch}")
+        smoothed_loss = None
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
             if clean_img is None:
@@ -171,9 +173,12 @@ def train(is_video = False):
             optimizer.step()
             optimizer.zero_grad()
 
-            if (i % 150) == 0:
-                print(f"Step: {i}, Loss: {loss.detach().item()}", flush=True)
+            if smoothed_loss is None:
+                smoothed_loss = loss.detach().item()
+            else:
+                smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item()
         
+        print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f}", flush=True)
         scheduler.step()
 
         val_loss = 0

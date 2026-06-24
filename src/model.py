@@ -42,6 +42,8 @@ class SpectralAttenuationNet(nn.Module):
             elif isinstance(m, nn.GroupNorm):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
+
+        nn.init.constant_(self.out_conv.bias, 4.0)
     
     def count_parameters(self):
         return sum(param.numel() for param in self.parameters())
