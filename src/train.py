@@ -5,9 +5,9 @@ import urllib.request
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
 from dataclasses import dataclass
-from safetensors.torch import save_file
 from dataset_synth import NormalDataset
 from model import SpectralAttenuationNet
+from safetensors.torch import save_file, load_file
 from fourier import fft2, ifft2, to_log_polar, from_log_polar
 
 @dataclass
@@ -135,6 +135,11 @@ def train(is_video = False):
         val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
     model = SpectralAttenuationNet(in_ch=3, base_ch=48)
+
+    ckpt_path = os.path.join("..", "model", "mirage.safetensors")
+    if os.path.exists(ckpt_path):
+        ckpt = load_file(ckpt_path)
+        model.load_state(ckpt)
 
     dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 7.0)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
