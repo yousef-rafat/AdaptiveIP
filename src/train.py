@@ -13,24 +13,26 @@ from fourier import fft2, ifft2, to_log_polar, from_log_polar
 @dataclass
 class MirageReturn:
     clean_img: torch.Tensor
+    mask_mean: int
     loss: torch.Tensor = None
 
 
-def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_temporal = 0.01, is_video=False):
+def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_sparse = 0.1, alpha_temporal = 0.01, is_video=False):
     # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
     # the goal is to reach log(1) = 0
     restored_fft = torch.log(torch.abs(restored_fft) + 1e-8)
     clean_fft = torch.log(torch.abs(clean_fft) + 1e-8)
 
     loss = F.l1_loss(restored_fft, clean_fft)
-    
+    sparse_loss = (1.0 - H_mask).abs().mean() * alpha_sparse
+
     loss_temp = 0.0
     if is_video:
         current_mask = H_mask[:, 1:] # frames: [1, 2]
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
-        loss_temp = F.l1_loss(current_mask, prev_mask)
+        loss_temp = F.l1_loss(current_mask, prev_mask) * alpha_temporal
 
-    return loss + (loss_temp * alpha_temporal)
+    return loss + sparse_loss + loss_temp
 
 _cache = {}
 
@@ -89,7 +91,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     if call_loss:
         loss = mirage_loss_function(fft_img_updated, fft_clean_img, attentuation_mask.view(*moire_batch.shape), is_video=is_video)
 
-    return MirageReturn(clean_img=img_updated, loss=loss)
+    return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=attentuation_mask.mean().item())
 
 
 def download_imagenet(dest_dir="./data"):
@@ -159,7 +161,7 @@ def train(is_video = False):
     num_of_vals = 10
     noop_val_loss = 0
     noop_calc_done = False
-    ema_loss = 0.95
+    ema_mean = ema_loss = 0.95
     accum_grad = 4
 
     print("started training")
@@ -167,6 +169,7 @@ def train(is_video = False):
     for epoch in range(1, num_epochs + 1):
         print(f"Epoch: {epoch}")
         smoothed_loss = None
+        smoothed_mean = None
         optimizer.zero_grad()
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
@@ -186,10 +189,12 @@ def train(is_video = False):
 
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
+                smoothed_mean = output.mask_mean
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
+                smoothed_mean = smoothed_mean * ema_mean + (1 - ema_mean) * output.mask_mean
         
-        print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f}", flush=True)
+        print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}", flush=True)
         scheduler.step()
 
         val_loss = 0
