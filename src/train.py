@@ -17,7 +17,7 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 
-def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_sparse = 0.1, alpha_temporal = 0.01, is_video=False):
+def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_sparse = 0.6, alpha_temporal = 0.01, is_video=False):
     # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
     # the goal is to reach log(1) = 0
     restored_fft = torch.log(torch.abs(restored_fft) + 1e-8)
@@ -142,6 +142,7 @@ def train(is_video = False):
     if os.path.exists(ckpt_path):
         ckpt = load_file(ckpt_path)
         model.load_state_dict(ckpt)
+        print("ckpt loaded")
 
     dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 7.0)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
