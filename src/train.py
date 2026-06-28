@@ -15,35 +15,34 @@ class MirageReturn:
     clean_img: torch.Tensor
     mask_mean: int
     loss: torch.Tensor = None
-
-
-def mirage_loss_function(restored_fft, clean_fft, corrupted_fft, cartesian_mask, H_mask, alpha_temporal = 0.01, is_video=False):
+    
+def mirage_loss_function(
+        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, alpha_sparse, alpha_temporal = 0.01, is_video=False
+    ):
     # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
     # the goal is to reach log(1) = 0
-    restored_mag = torch.abs(restored_fft)
-    clean_mag = torch.abs(clean_fft)
-
-    # 2. Compute stable log-magnitude representations
-    restored_fft_log = torch.log(restored_mag + 1e-8)
-    clean_fft_log = torch.log(clean_mag + 1e-8)
-
-    loss = F.l1_loss(restored_fft_log, clean_fft_log)
+    restored_log = torch.log(torch.abs(restored_fft) + 1e-8)
+    clean_log = torch.log(torch.abs(clean_fft) + 1e-8)
+    loss = F.l1_loss(restored_log, clean_log)
     
     with torch.no_grad():
-        corrupted_fft = torch.abs(corrupted_fft)
+        # calculate the sparse loss on 64x64 instead of 1024x1024 res
+        log_excess = (moire_lp - clean_img_lp).clamp(min=0.0)
+        log_excess = log_excess / (log_excess.amax(dim = (-2, -1), keepdim=True) + 1e-8)
 
-        moire_ratio = corrupted_fft / (clean_mag + 1e-8)
-        weighted = (1 / moire_ratio).clamp(0, 1)
+        content_weight = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
     
-    sparse_loss = (torch.abs(1.0 - cartesian_mask) * weighted).mean()
+    sparse_loss = (torch.abs(1.0 - raw_lp_mask) * content_weight).mean() 
 
     loss_temp = 0.0
     if is_video:
+        dim = moire_lp.size(-1)
+        H_mask = raw_lp_mask.view(B, T, 1, dim, dim)
         current_mask = H_mask[:, 1:] # frames: [1, 2]
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
         loss_temp = F.l1_loss(current_mask, prev_mask) * alpha_temporal
 
-    return loss + sparse_loss + loss_temp
+    return loss + (sparse_loss * alpha_sparse) + loss_temp
 
 _cache = {}
 
@@ -83,10 +82,10 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     max_mag = mag_from_moire.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1)
 
     moire_fft_mag = (mag_from_moire - min_mag) / (max_mag - min_mag + 1e-8)
-    moire_fft_mag = to_log_polar(moire_fft_mag)
+    moire_lp = to_log_polar(moire_fft_mag)
 
-    attentuation_mask = model(moire_fft_mag)
-    returned_mask = from_log_polar(attentuation_mask, image_shape=(H, W))
+    attent_mask_model_out = model(moire_lp)
+    returned_mask = from_log_polar(attent_mask_model_out, image_shape=(H, W))
 
     pixel_space_r = get_dc_mask(H, W, device)
     attentuation_mask = torch.where(
@@ -100,8 +99,15 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
     loss = None
     if call_loss:
+        clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
+        min_mag = clean_img_mag.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1)
+        max_mag = clean_img_mag.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1)
+        clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
+        clean_img_lp = to_log_polar(clean_img_mag)
+
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, moire_fft_img, attentuation_mask, attentuation_mask.view(*moire_batch.shape), is_video=is_video
+            fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
+            clean_img_lp, alpha_sparse=0.5, is_video=is_video, B=B, T=T
         )
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=attentuation_mask.mean().item())
