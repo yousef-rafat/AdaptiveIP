@@ -17,14 +17,25 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 
-def mirage_loss_function(restored_fft, clean_fft, H_mask, alpha_sparse = 0.6, alpha_temporal = 0.01, is_video=False):
+def mirage_loss_function(restored_fft, clean_fft, corrupted_fft, cartesian_mask, H_mask, alpha_temporal = 0.01, is_video=False):
     # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
     # the goal is to reach log(1) = 0
-    restored_fft = torch.log(torch.abs(restored_fft) + 1e-8)
-    clean_fft = torch.log(torch.abs(clean_fft) + 1e-8)
+    restored_mag = torch.abs(restored_fft)
+    clean_mag = torch.abs(clean_fft)
 
-    loss = F.l1_loss(restored_fft, clean_fft)
-    sparse_loss = (1.0 - H_mask).abs().mean() * alpha_sparse
+    # 2. Compute stable log-magnitude representations
+    restored_fft_log = torch.log(restored_mag + 1e-8)
+    clean_fft_log = torch.log(clean_mag + 1e-8)
+
+    loss = F.l1_loss(restored_fft_log, clean_fft_log)
+    
+    with torch.no_grad():
+        corrupted_fft = torch.abs(corrupted_fft)
+
+        moire_ratio = corrupted_fft / (clean_mag + 1e-8)
+        weighted = (1 / moire_ratio).clamp(0, 1)
+    
+    sparse_loss = (torch.abs(1.0 - cartesian_mask) * weighted).mean()
 
     loss_temp = 0.0
     if is_video:
@@ -158,6 +169,7 @@ def train(is_video = False):
     num_epochs = 5
     optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
+    optimizer.state.clear()
 
     num_of_vals = 10
     noop_val_loss = 0
