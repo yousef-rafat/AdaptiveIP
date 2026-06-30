@@ -3,6 +3,31 @@ import numpy as np
 import matplotlib.pyplot as plt
 from fourier import synthesize_physical_moire, fft2
 
+def debug_oracle_visuals(moire_lp, clean_lp, log_excess, content_weight, lp_mask_raw):
+    m   = moire_lp[0, 0].mean(dim=0).detach().cpu().numpy()
+    c   = clean_lp[0, 0].mean(dim=0).detach().cpu().numpy()
+    exc = log_excess[0, 0].mean(dim=0).detach().cpu().numpy()
+    cw  = content_weight[0, 0].mean(dim=0).detach().cpu().numpy()
+    msk = lp_mask_raw[0, 0, 0].detach().cpu().numpy()
+
+    fig, axes = plt.subplots(1, 5, figsize=(20, 4))
+    fig.suptitle("Oracle & Model Debugger", fontsize=16)
+
+    axes[0].imshow(m, cmap='magma'); axes[0].set_title('1. Moiré LP (Input)')
+    axes[1].imshow(c, cmap='magma'); axes[1].set_title('2. Clean LP (Target)')
+    axes[2].imshow(exc, cmap='magma'); axes[2].set_title('3. Log Excess (Difference)')
+    
+    # vmin=0, vmax=1 forces the color scale so we see absolute values
+    axes[3].imshow(cw, cmap='gray', vmin=0, vmax=1); axes[3].set_title('4. Content Weight (THE TAX)')  # noqa: E702
+    axes[4].imshow(msk, cmap='gray', vmin=0, vmax=1); axes[4].set_title('5. Model Output (H_mask)') # noqa: E702
+
+    for ax in axes:
+        ax.axis('off')
+
+    plt.tight_layout()
+    plt.savefig("oracle_debug.png", dpi=150)
+    exit(0) 
+
 def test_moire_generation(frequency_domain=False):
     size = 512
     x = np.linspace(-size/2, size/2, size)

@@ -17,7 +17,7 @@ class MirageReturn:
     loss: torch.Tensor = None
     
 def mirage_loss_function(
-        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, alpha_sparse, alpha_temporal = 0.01, is_video=False
+        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, alpha_temporal = 0.01, is_video=False
     ):
     # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
     # the goal is to reach log(1) = 0
@@ -42,7 +42,7 @@ def mirage_loss_function(
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
         loss_temp = F.l1_loss(current_mask, prev_mask) * alpha_temporal
 
-    return loss + (sparse_loss * alpha_sparse) + loss_temp
+    return loss + sparse_loss + loss_temp
 
 _cache = {}
 
@@ -100,14 +100,13 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     loss = None
     if call_loss:
         clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
-        min_mag = clean_img_mag.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1)
-        max_mag = clean_img_mag.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1)
+
         clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
         clean_img_lp = to_log_polar(clean_img_mag)
 
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
-            clean_img_lp, alpha_sparse=0.5, is_video=is_video, B=B, T=T
+            clean_img_lp, is_video=is_video, B=B, T=T
         )
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=attentuation_mask.mean().item())
