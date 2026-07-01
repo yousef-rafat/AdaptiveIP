@@ -2,6 +2,7 @@ import torch
 import numpy as np
 import torch.nn.functional as F
 from scipy.ndimage import gaussian_filter
+from anisotropic_interpolation import anisotropic_ewa_triton
 from colour_demosaicing import demosaicing_CFA_Bayer_Malvar2004, demosaicing_CFA_Bayer_bilinear
 
 
@@ -81,7 +82,7 @@ def get_inverse_log_polar_grid(H, W, f_min, f_max, device):
         grid = _local_fourier_cache["inverse_grid"]
     return grid
 
-def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707):
+def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707, sigma=0.4, max_radius=20):
     B, _, H, W = fft_mag.shape
     device = fft_mag.device
 
@@ -89,10 +90,10 @@ def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707):
 
     # use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
-    return F.grid_sample(fft_mag, grid.to(fft_mag.dtype), "bilinear", padding_mode="zeros", align_corners=False)
+    return anisotropic_ewa_triton(fft_mag, grid.to(fft_mag.dtype), sigma=sigma, max_radius=max_radius)
 
 
-def from_log_polar(log_mask, image_shape, f_min = 1/3840, f_max=0.707):
+def from_log_polar(log_mask, image_shape, f_min = 1/3840, f_max=0.707, sigma=0.4, max_radius=4):
     device = log_mask.device
     B = log_mask.shape[0]
     H, W = image_shape
@@ -100,7 +101,7 @@ def from_log_polar(log_mask, image_shape, f_min = 1/3840, f_max=0.707):
     grid = get_inverse_log_polar_grid(H, W, f_min, f_max, device)
 
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
-    return F.grid_sample(log_mask, grid.to(log_mask.dtype), "bilinear", padding_mode="zeros", align_corners=False)
+    return anisotropic_ewa_triton(log_mask, grid.to(log_mask.dtype), sigma=sigma, max_radius=max_radius)
 
 class IRRSmoother:
     def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
