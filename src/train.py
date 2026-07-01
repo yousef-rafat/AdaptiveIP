@@ -20,10 +20,17 @@ def mirage_loss_function(
         restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, alpha_temporal = 0.01, is_video=False
     ):
     # log(F_moire * H_mask) - log(F_clean) == log(F_moire * H_mask / F_clean)
-    # the goal is to reach log(1) = 0
+    # the goal is to reach log(1) = 0 (mag. loss)
     restored_log = torch.log(torch.abs(restored_fft) + 1e-8)
     clean_log = torch.log(torch.abs(clean_fft) + 1e-8)
     loss = F.l1_loss(restored_log, clean_log)
+
+    # cosine phase loss
+    # cos(theta1 - theta2) = Re(Z1 * conj(Z2)) / (|Z1| * |Z2|)
+    product = torch.real(restored_fft * torch.conj(clean_fft))
+    div_mag = torch.abs(restored_fft) * torch.abs(clean_fft) + 1e-8
+    phase_diff_cos = product / div_mag
+    phase_loss = (1 - phase_diff_cos).mean()
     
     with torch.no_grad():
         # calculate the sparse loss on 64x64 instead of 1024x1024 res
@@ -32,17 +39,21 @@ def mirage_loss_function(
 
         content_weight = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
     
-    sparse_loss = (torch.abs(1.0 - raw_lp_mask) * content_weight).mean() 
+    # sparse_loss
+    real_dev = raw_lp_mask[:, 0:1] - 1.0
+    imag_dev = raw_lp_mask[:, 1:2]
+    deviation_mag = torch.sqrt(real_dev**2 + imag_dev**2 + 1e-8)
+    sparse_loss = (deviation_mag * content_weight).mean()
 
     loss_temp = 0.0
     if is_video:
         dim = moire_lp.size(-1)
-        H_mask = raw_lp_mask.view(B, T, 1, dim, dim)
+        H_mask = raw_lp_mask.view(B, T, 2, dim, dim)
         current_mask = H_mask[:, 1:] # frames: [1, 2]
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
         loss_temp = F.l1_loss(current_mask, prev_mask) * alpha_temporal
 
-    return loss + sparse_loss + loss_temp
+    return loss + phase_loss + sparse_loss + loss_temp
 
 _cache = {}
 

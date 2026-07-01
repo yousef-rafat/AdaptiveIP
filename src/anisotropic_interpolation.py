@@ -87,7 +87,6 @@ def anisotropic_ewa_kernel(
             dist_sq = dist_x * dist_x + dist_y * dist_y
 
             mask = dist_sq <= 1.0
-            # FIX: Renamed 'w' to 'weight' so we don't overwrite the width index!
             weight = tl.where(mask, tl.exp(-0.5 * dist_sq), 0.0)
 
             sx = x_src + dx_f
