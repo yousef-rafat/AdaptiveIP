@@ -28,8 +28,7 @@ class SpectralAttenuationNet(nn.Module):
         self.conv5 = ConvBlock(base_ch, base_ch, dilation=16, padding=16)
         self.conv6 = ConvBlock(base_ch, base_ch, dilation=1, padding=1)
         
-        self.out_conv = nn.Conv2d(base_ch, 1, kernel_size=3, padding=1)
-        self.out = nn.Sigmoid()
+        self.out_conv = nn.Conv2d(base_ch, 2, kernel_size=3, padding=1)
         
         self._init_weights()
     
@@ -43,7 +42,8 @@ class SpectralAttenuationNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
-        nn.init.constant_(self.out_conv.bias, 4.0)
+        nn.init.constant_(self.out_conv.bias[0], 1.0) # real part
+        nn.init.constant_(self.out_conv.bias[1], 0.0) # imaginary part
     
     def count_parameters(self):
         return sum(param.numel() for param in self.parameters())
@@ -56,9 +56,5 @@ class SpectralAttenuationNet(nn.Module):
         x = self.conv5(x)
         x = self.conv6(x)
         
-        H_raw = self.out(self.out_conv(x))
-        
-        H_sym = torch.roll(H_raw, shifts=32, dims=3)
-        H = 0.5 * (H_raw + H_sym)
-        
+        H = self.out_conv(x)
         return H
