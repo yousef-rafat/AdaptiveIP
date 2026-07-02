@@ -101,11 +101,11 @@ class MirageDataset(torch.utils.data.Dataset):
 
         img = turbo_jpeg.decode(img, pixel_format=turbojpeg.TJPF_RGB, flags=TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE)
 
-        return np.array(img).astype(np.float32) / 255.0, dims
+        return np.array(img), dims
         
     def _load_and_crop_video(self, path, crop=False, dims=None):
         vid = extract_video_av(path)
-        vid = vid.float() / 255.0
+        vid = vid.float()
 
         T, H, W, _ = vid.shape
         if T < self.seq_len:
