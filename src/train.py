@@ -170,10 +170,10 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
 
 def train(is_video = False):
 
-    world_count = int(os.environ["WORLD_SIZE"])
+    world_size = int(os.environ["WORLD_SIZE"])
     local_rank = int(os.environ["LOCAL_RANK"])
 
-    dist.init_process_group(backend="nccl", world_size=world_count, rank=local_rank)
+    dist.init_process_group(backend="nccl", world_size=world_size, rank=local_rank)
 
     # TODO: Figure data path for video
     if not is_video:
@@ -203,8 +203,8 @@ def train(is_video = False):
         model.load_state_dict(ckpt)
         print("ckpt loaded")
 
-    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 8.0)
-    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
+    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 8.0, world_size=world_size, local_rank=local_rank)
+    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11, world_size=world_size, local_rank=local_rank)
 
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
     val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False)
