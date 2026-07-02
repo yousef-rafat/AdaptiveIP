@@ -2,9 +2,11 @@ import av
 import os
 import glob
 import torch
+import shutil
 import logging
 import turbojpeg
 import numpy as np
+import torch.distributed as dist
 from fourier import synthesize_physical_moire
 from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
@@ -21,10 +23,12 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None, device="cuda"):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None, device="cuda", world_size=1, local_rank=0):
         self.dir = dir
         self.size = size
         self.device = device
+        self.world_size = world_size
+        self.local_rank = local_rank
         self.is_video = is_video
         self.seq_len = seq_len
         self.no_moire_percentage = no_moire_percentage
@@ -44,15 +48,26 @@ class MirageDataset(torch.utils.data.Dataset):
 
         iterator = iter(self.file_paths)
         self.file_paths = list(zip(iterator, iterator))
+        self._cache_dir = "/dev/shm/mirage_cache"
 
         self._ram_cache = {}
         only_load = only_load if only_load is not None else len(self.file_paths)
         self._create_ram_cache(ram_cache_gigs, only_load)
 
+        if dist.is_initialized() and self.world_size > 1:
+            dist.barrier()
+
     def __len__(self):
         return len(self.file_paths)
 
     def _create_ram_cache(self, ram_cache_gigs, only_load):
+        if self.local_rank != 0:
+            return
+        
+        if os.path.exists(self._cache_dir):
+            shutil.rmtree(self._cache_dir)
+        os.makedirs(self._cache_dir, exist_ok=True)
+
         limit_ram = int((1024 ** 3) * ram_cache_gigs)
 
         def process_single(i):
@@ -70,8 +85,12 @@ class MirageDataset(torch.utils.data.Dataset):
                 img, noise = result
 
                 pair_bytes = img.nbytes + noise.nbytes
+
                 if pair_bytes < limit_ram:
-                    self._ram_cache[f"{i}"] = (img, noise)
+                    with open(os.path.join(self._cache_dir, f"{i}_1.jpg"), "wb") as f:
+                        f.write(img)
+                    with open(os.path.join(self._cache_dir, f"{i}_2.jpg"), "wb") as f:
+                        f.write(noise)
                     limit_ram -= pair_bytes
                 else:
                     break
@@ -170,7 +189,10 @@ class NormalDataset(MirageDataset):
     def __getitem__(self, idx):
 
         if f"{idx}" in self._ram_cache:
-            img, noise = self._ram_cache[f"{idx}"]
+            with open(self._cache_dir, f"{idx}_1.jpg", "rb") as f:
+                img = f.read()
+            with open(self._cache_dir, f"{idx}_2.jpg", "rb") as f:
+                noise = f.read()
         else:
             img, noise = self.handle_data(idx, crop=True)
 

@@ -6,8 +6,6 @@ import matplotlib.pyplot as plt
 import torch.nn.functional as F
 import torch.distributed as dist
 from dataclasses import dataclass
-import torch.multiprocessing as mp
-from contextlib import nullcontext
 from dataset_synth import NormalDataset
 from model import SpectralAttenuationNet
 from safetensors.torch import save_file, load_file
@@ -170,7 +168,10 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
 
     plt.show()
 
-def train(local_rank, world_count, is_video = False):
+def train(is_video = False):
+
+    world_count = int(os.environ["WORLD_SIZE"])
+    local_rank = int(os.environ["LOCAL_RANK"])
 
     dist.init_process_group(backend="nccl", world_size=world_count, rank=local_rank)
 
@@ -180,6 +181,12 @@ def train(local_rank, world_count, is_video = False):
         val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
     model = SpectralAttenuationNet(in_ch=3, base_ch=48)
+
+    device = torch.device(f"cuda:{local_rank}")
+    torch.cuda.set_device(device)
+
+    dtype = torch.float32
+    model.to(device).to(dtype)
 
     model = torch.nn.parallel.DistributedDataParallel(
         model,
@@ -199,16 +206,12 @@ def train(local_rank, world_count, is_video = False):
     dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 8.0)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
 
-    train_sampler = torch.utils.data.distributed.DistributedSampler(dataset)
+    train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
     val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False)
 
     dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
-    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, shuffle=True, sampler=train_sampler)
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler)
-    
-    device = torch.device(f"cuda:{local_rank}")
-    dtype = torch.float32
-    model.to(device).to(dtype)
 
     num_epochs = 5
     optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-4)
@@ -223,10 +226,12 @@ def train(local_rank, world_count, is_video = False):
 
     if local_rank == 0:
         print("started training")
-        print(f"model size: {model.count_parameters()}")
+        print(f"model size: {model.module.count_parameters()}")
 
     for epoch in range(1, num_epochs + 1):
-        print(f"Epoch: {epoch}")
+        if local_rank == 0:
+            print(f"Epoch: {epoch}")
+
         smoothed_loss = None
         smoothed_mean = None
         optimizer.zero_grad()
@@ -294,13 +299,9 @@ def train(local_rank, world_count, is_video = False):
 
     if local_rank == 0:
         plot_final_results(cleaned_img, clean_img, noisy_img)
-        save_file(model.state_dict(), "model.safetensors")
+        save_file(model.module.state_dict(), "model.safetensors")
 
     dist.destroy_process_group()
 
 if __name__ == "__main__":
-    is_video = False
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = "29500"
-    world_size = torch.cuda.device_count()
-    mp.spawn(train, args=(world_size, is_video), nprocs=world_size, join=True)
+    train(is_video=False)
