@@ -188,6 +188,13 @@ def train(is_video = False):
     dtype = torch.float32
     model.to(device).to(dtype)
 
+
+    ckpt_path = os.path.join("..", "model", "mirage.safetensors")
+    if os.path.exists(ckpt_path):
+        ckpt = load_file(ckpt_path)
+        model.load_state_dict(ckpt)
+        print("ckpt loaded")
+
     model = torch.nn.parallel.DistributedDataParallel(
         model,
         output_device=local_rank,
@@ -197,13 +204,7 @@ def train(is_video = False):
         static_graph=False
     )
 
-    ckpt_path = os.path.join("..", "model", "mirage.safetensors")
-    if os.path.exists(ckpt_path):
-        ckpt = load_file(ckpt_path)
-        model.load_state_dict(ckpt)
-        print("ckpt loaded")
-
-    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 8.0, world_size=world_size, local_rank=local_rank)
+    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11, world_size=world_size, local_rank=local_rank)
 
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
