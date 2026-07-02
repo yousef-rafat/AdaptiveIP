@@ -5,6 +5,7 @@ import urllib.request
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
 from dataclasses import dataclass
+import torch.multiprocessing as mp
 from dataset_synth import NormalDataset
 from model import SpectralAttenuationNet
 from safetensors.torch import save_file, load_file
@@ -167,7 +168,7 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
 
     plt.show()
 
-def train(is_video = False):
+def train(world_count, is_video = False):
 
     # TODO: Figure data path for video
     if not is_video:
@@ -270,4 +271,8 @@ def train(is_video = False):
     save_file(model.state_dict(), "model.safetensors")
 
 if __name__ == "__main__":
-    train()
+    is_video = False
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29500"
+    world_size = torch.cuda.device_count()
+    mp.spawn(train, args=(world_size, is_video), nprocs=world_size, join=True)
