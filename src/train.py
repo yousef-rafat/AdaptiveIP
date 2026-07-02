@@ -4,8 +4,10 @@ import tarfile
 import urllib.request
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
+import torch.distributed as dist
 from dataclasses import dataclass
 import torch.multiprocessing as mp
+from contextlib import nullcontext
 from dataset_synth import NormalDataset
 from model import SpectralAttenuationNet
 from safetensors.torch import save_file, load_file
@@ -168,7 +170,9 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
 
     plt.show()
 
-def train(world_count, is_video = False):
+def train(local_rank, world_count, is_video = False):
+
+    dist.init_process_group(backend="nccl", world_size=world_count, rank=local_rank)
 
     # TODO: Figure data path for video
     if not is_video:
@@ -177,20 +181,32 @@ def train(world_count, is_video = False):
 
     model = SpectralAttenuationNet(in_ch=3, base_ch=48)
 
+    model = torch.nn.parallel.DistributedDataParallel(
+        model,
+        output_device=local_rank,
+        device_ids=[local_rank],
+        find_unused_parameters=False,
+        bucket_cap_mb=100,
+        static_graph=False
+    )
+
     ckpt_path = os.path.join("..", "model", "mirage.safetensors")
     if os.path.exists(ckpt_path):
         ckpt = load_file(ckpt_path)
         model.load_state_dict(ckpt)
         print("ckpt loaded")
 
-    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 7.0)
+    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 8.0)
     val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11)
 
+    train_sampler = torch.utils.data.distributed.DistributedSampler(dataset)
+    val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False)
+
     dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
-    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, shuffle=True)
-    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16)
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, shuffle=True, sampler=train_sampler)
+    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler)
     
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(f"cuda:{local_rank}")
     dtype = torch.float32
     model.to(device).to(dtype)
 
@@ -205,13 +221,19 @@ def train(world_count, is_video = False):
     ema_mean = ema_loss = 0.95
     accum_grad = 4
 
-    print("started training")
-    print(f"model size: {model.count_parameters()}")
+    if local_rank == 0:
+        print("started training")
+        print(f"model size: {model.count_parameters()}")
+
     for epoch in range(1, num_epochs + 1):
         print(f"Epoch: {epoch}")
         smoothed_loss = None
         smoothed_mean = None
         optimizer.zero_grad()
+
+        train_sampler.set_epoch(epoch)
+        val_sampler.set_epoch(epoch)
+
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
             if clean_img is None:
@@ -237,8 +259,10 @@ def train(world_count, is_video = False):
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
                 smoothed_mean = smoothed_mean * ema_mean + (1 - ema_mean) * output.mask_mean
-        
-        print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}", flush=True)
+
+        if local_rank == 0:
+            print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}", flush=True)
+
         scheduler.step()
 
         val_loss = 0
@@ -263,12 +287,16 @@ def train(world_count, is_video = False):
                 if i == num_of_vals:
                     break
             # no-op is a baseline
-            print(f"Val Loss: {val_loss / num_of_vals}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
+            if local_rank == 0:
+                print(f"Val Loss: {val_loss / num_of_vals}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
             noop_calc_done = True
         model.train()
 
-    plot_final_results(cleaned_img, clean_img, noisy_img)
-    save_file(model.state_dict(), "model.safetensors")
+    if local_rank == 0:
+        plot_final_results(cleaned_img, clean_img, noisy_img)
+        save_file(model.state_dict(), "model.safetensors")
+
+    dist.destroy_process_group()
 
 if __name__ == "__main__":
     is_video = False
