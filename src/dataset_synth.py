@@ -21,9 +21,10 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None, device="cuda"):
         self.dir = dir
         self.size = size
+        self.device = device
         self.is_video = is_video
         self.seq_len = seq_len
         self.no_moire_percentage = no_moire_percentage
@@ -170,14 +171,12 @@ class NormalDataset(MirageDataset):
 
         if f"{idx}" in self._ram_cache:
             img, noise = self._ram_cache[f"{idx}"]
-            img = img.astype(np.float32) / 255.0
-            noise = noise.astype(np.float32) / 255.0
         else:
             img, noise = self.handle_data(idx, crop=True)
 
         if img is None:
             return None, None
 
-        img = torch.from_numpy(img).permute(0, 3, 1, 2)
-        noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
+        img = torch.from_numpy(img).permute(0, 3, 1, 2).to(self.device, non_blocking=True).float() / 255.0
+        noise = torch.from_numpy(noise).permute(0, 3, 1, 2).to(self.device, non_blocking=True).float() / 255.0
         return img, noise
