@@ -177,6 +177,6 @@ class NormalDataset(MirageDataset):
         if img is None:
             return None, None
 
-        img = torch.from_numpy(img).permute(0, 3, 1, 2).to(self.device, non_blocking=True).float() / 255.0
-        noise = torch.from_numpy(noise).permute(0, 3, 1, 2).to(self.device, non_blocking=True).float() / 255.0
+        img = torch.from_numpy(img).permute(0, 3, 1, 2)
+        noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
         return img, noise
