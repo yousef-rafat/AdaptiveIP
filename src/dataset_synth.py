@@ -7,9 +7,9 @@ import logging
 import turbojpeg
 import numpy as np
 import torch.distributed as dist
-from fourier import synthesize_physical_moire
 from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
+from fourier import synthesize_physical_moire, extract_apply_moire
 
 def extract_video_av(path):
     container = av.open(path)
@@ -195,6 +195,11 @@ class NormalDataset(MirageDataset):
                 noise = f.read()
         else:
             img, noise = self.handle_data(idx, crop=True)
+
+        # NOTE: the datasets with synth (img, noise) pairs create images with different
+        # details, high-level frequencies that confuses the model in training
+        # solution is to create an image of img = gt + extracted_noise
+        img = extract_apply_moire(img, noise)
 
         if img is None:
             return None, None

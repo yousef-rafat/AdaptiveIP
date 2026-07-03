@@ -1,6 +1,6 @@
+import cv2
 import torch
 import numpy as np
-import torch.nn.functional as F
 from scipy.ndimage import gaussian_filter
 from anisotropic_interpolation import anisotropic_ewa_triton
 from colour_demosaicing import demosaicing_CFA_Bayer_Malvar2004, demosaicing_CFA_Bayer_bilinear
@@ -194,3 +194,21 @@ def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_si
     normal_noise = np.random.normal(0, noise_sigma, img.shape)
     img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
     return torch.from_numpy(img).permute(2, 0, 1)
+
+def extract_apply_moire(gt, moire):
+    gt = cv2.cvtColor(gt, cv2.COLOR_RGB2GRAY)
+    moire = cv2.cvtColor(moire, cv2.COLOR_RGB2GRAY)
+
+    flow = cv2.calcOpticalFlowFarneback(
+        gt, moire, None, pyr_scale=0.4, levels=2,
+        winsize=11, iterations=1, poly_n=5, poly_sigma=1.1, flags=0
+    )
+
+    H, W = gt.shape[:2]
+    flow_map_x, flow_map_y = np.meshgrid(np.arange(W), np.arange(H))
+    map_x = (flow_map_x + flow[:, :, 0]).astype(np.float32)
+    map_y = (flow_map_y + flow[:, :, 1]).astype(np.float32)
+
+    moire_warped = cv2.remap(moire, map_x, map_y, cv2.INTER_LINEAR)
+    noise = moire_warped - gt
+    return noise - noise.mean()
