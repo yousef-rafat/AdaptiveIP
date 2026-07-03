@@ -166,7 +166,7 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
     ax[1].set_title("Original Clean Image")
     ax[2].set_title("Noisy Image")
 
-    plt.show()
+    plt.savefig("compare.png")
 
 def train(is_video = False):
 
