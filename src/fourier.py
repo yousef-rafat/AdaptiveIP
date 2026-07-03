@@ -211,4 +211,6 @@ def extract_apply_moire(gt, moire):
 
     moire_warped = cv2.remap(moire, map_x, map_y, cv2.INTER_LINEAR)
     noise = moire_warped - gt
-    return noise - noise.mean()
+    noise = noise - noise.mean()
+    corrupted = gt + noise
+    return np.clip(corrupted, 0, 1)
