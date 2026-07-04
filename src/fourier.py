@@ -1,6 +1,7 @@
-import cv2
 import torch
 import numpy as np
+import torch.nn.functional as F
+from farneback_flow import get_farneback
 from scipy.ndimage import gaussian_filter
 from anisotropic_interpolation import anisotropic_ewa_triton
 from colour_demosaicing import demosaicing_CFA_Bayer_Malvar2004, demosaicing_CFA_Bayer_bilinear
@@ -195,22 +196,25 @@ def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_si
     img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
     return torch.from_numpy(img).permute(2, 0, 1)
 
-def extract_apply_moire(gt, moire):
-    gt = cv2.cvtColor(gt, cv2.COLOR_RGB2GRAY)
-    moire = cv2.cvtColor(moire, cv2.COLOR_RGB2GRAY)
+def extract_apply_moire(gt, moire, device):
+    gt_gray = 0.299 * gt[:, 0] + 0.587 * gt[:, 1] + 0.114 * gt[:, 2]
+    moire_gray = 0.299 * moire[:, 0] + 0.587 * moire[:, 1] + 0.114 * moire[:, 2]
+    
+    fb = get_farneback(
+        device, pyr_scale=0.5, levels=3, winsize=15, iterations=3, poly_n=5, poly_sigma=1.2
+    )
+    flow = fb(gt_gray, moire_gray)
+    _, _, H, W = flow.shape
 
-    flow = cv2.calcOpticalFlowFarneback(
-        gt, moire, None, pyr_scale=0.4, levels=2,
-        winsize=11, iterations=1, poly_n=5, poly_sigma=1.1, flags=0
+    gy, gx = fb._get_mesh(H, W)
+    grid_x = ((gx + flow[:, 0]) / max(W - 1, 1)) * 2.0 - 1.0
+    grid_y = ((gy + flow[:, 1]) / max(H - 1, 1)) * 2.0 - 1.0
+
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+    moire_warped = F.grid_sample(
+        moire, grid, mode="bilinear", padding_mode='border', align_corners=True
     )
 
-    H, W = gt.shape[:2]
-    flow_map_x, flow_map_y = np.meshgrid(np.arange(W), np.arange(H))
-    map_x = (flow_map_x + flow[:, :, 0]).astype(np.float32)
-    map_y = (flow_map_y + flow[:, :, 1]).astype(np.float32)
-
-    moire_warped = cv2.remap(moire, map_x, map_y, cv2.INTER_LINEAR)
     noise = moire_warped - gt
     noise = noise - noise.mean()
-    corrupted = gt + noise
-    return np.clip(corrupted, 0, 1)
+    return noise
