@@ -8,6 +8,7 @@ import torch.distributed as dist
 from dataclasses import dataclass
 from dataset_synth import NormalDataset
 from model import SpectralAttenuationNet
+from fourier import extract_apply_moire
 from safetensors.torch import save_file, load_file
 from fourier import fft2, ifft2, to_log_polar, from_log_polar
 
@@ -237,6 +238,11 @@ def train(is_video = False):
 
             clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
             noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
+
+            # NOTE: the datasets with synth (img, noise) pairs create images with different
+            # details, high-level frequencies that confuses the model in training
+            # solution is to create an image of img = gt + extracted_noise
+            clean_img = extract_apply_moire(clean_img, noisy_img)
 
             output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
             loss = output.loss
