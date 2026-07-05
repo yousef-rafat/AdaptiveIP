@@ -242,7 +242,7 @@ def train(is_video = False):
             # NOTE: the datasets with synth (img, noise) pairs create images with different
             # details, high-level frequencies that confuses the model in training
             # solution is to create an image of img = gt + extracted_noise
-            clean_img = extract_apply_moire(clean_img, noisy_img)
+            clean_img = extract_apply_moire(clean_img, noisy_img, device)
 
             output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
             loss = output.loss

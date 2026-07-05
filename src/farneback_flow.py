@@ -178,11 +178,6 @@ def flow_solve_kernel(c_ptr, flow_in_ptr, flow_out_ptr, fw_ptr, H, W, H_pad, W_p
     tl.store(flow_out_ptr_b + 0 * H * W + gh_safe * W + gw_safe, u, mask=mask)
     tl.store(flow_out_ptr_b + 1 * H * W + gh_safe * W + gw_safe, v, mask=mask)
 
-
-# =============================================================================
-# Wrapper (Batched)
-# =============================================================================
-
 class FarnebackTriton:
     def __init__(self, pyr_scale=0.4, levels=2, winsize=11, iterations=1,
                  poly_n=5, poly_sigma=1.1, device='cuda'):
