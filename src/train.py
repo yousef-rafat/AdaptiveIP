@@ -104,6 +104,11 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     complex_mask_sym = torch.conj(torch.flip(complex_mask, dims=[-2, -1]))
     attentuation_mask = 0.5 * (complex_mask + complex_mask_sym)
 
+    # pervent amplification
+    mag = torch.abs(attentuation_mask)
+    scale = torch.where(mag > 1.0, 1.0 / (mag + 1e-8), torch.ones_like(mag))
+    attentuation_mask = attentuation_mask * scale
+
     attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
     fft_img_updated = moire_fft_img * attentuation_mask
     fft_clean_img = fft2(clean_batch)
