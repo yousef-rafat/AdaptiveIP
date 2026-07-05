@@ -19,11 +19,15 @@ class MirageReturn:
     loss: torch.Tensor = None
     
 def mirage_loss_function(
-        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, alpha_temporal = 0.01, is_video=False
+        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, clean_batch, img_updated, alpha_temporal = 0.01, is_video=False
     ):
 
-    loss = F.l1_loss(restored_fft, clean_fft)
-    
+    pixel_loss = F.l1_loss(clean_batch, img_updated)
+    mag_loss = F.l1_loss(
+        torch.log(torch.abs(restored_fft) + 1e-8), torch.log(torch.abs(clean_fft) + 1e-8)
+    )
+    loss = pixel_loss + mag_loss
+
     with torch.no_grad():
         # calculate the sparse loss on 64x64 instead of 1024x1024 res
         log_excess = (moire_lp - clean_img_lp).clamp(min=0.0)
@@ -105,6 +109,9 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     fft_clean_img = fft2(clean_batch)
     img_updated = ifft2(fft_img_updated)
 
+    if torch.is_complex(img_updated):
+        img_updated = img_updated.real
+
     loss = None
     if call_loss:
         clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
@@ -114,7 +121,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
-            clean_img_lp, is_video=is_video, B=B, T=T
+            clean_img_lp, clean_batch, img_updated, is_video=is_video, B=B, T=T
         )
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=attentuation_mask.mean().item())
