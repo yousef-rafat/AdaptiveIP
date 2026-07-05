@@ -199,12 +199,13 @@ class NormalDataset(MirageDataset):
 
         if img is None:
             return None, None
-        
-        # horizontal flip
-        if np.random.rand() > 0.5:
-            img = img[:, :, ::-1, :]
-            noise = noise[:, :, ::-1, :]
 
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
+        
+        # horizontal flip
+        if np.random.rand() > 0.5:
+            img = torch.flip(img, dims=[3])
+            noise = torch.flip(noise, dims=[3])
+
         return img, noise
