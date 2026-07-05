@@ -121,7 +121,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
-            clean_img_lp, clean_batch, img_updated, is_video=is_video, B=B, T=T
+            clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
         )
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=attentuation_mask.mean().item())
