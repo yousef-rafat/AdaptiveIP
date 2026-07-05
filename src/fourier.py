@@ -197,6 +197,9 @@ def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_si
     return torch.from_numpy(img).permute(2, 0, 1)
 
 def extract_apply_moire(gt, moire, device):
+    B, T, C, H, W = gt.shape
+    moire = moire.view(B * T, C, H, W)
+    gt = gt.view(B * T, C, H, W)
     gt_gray = 0.299 * gt[:, 0] + 0.587 * gt[:, 1] + 0.114 * gt[:, 2]
     moire_gray = 0.299 * moire[:, 0] + 0.587 * moire[:, 1] + 0.114 * moire[:, 2]
     
@@ -217,4 +220,4 @@ def extract_apply_moire(gt, moire, device):
 
     noise = moire_warped - gt
     noise = noise - noise.mean()
-    return noise
+    return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)

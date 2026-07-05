@@ -111,7 +111,7 @@ def poly_expand_fused_kernel(img1_ptr, img2_ptr, out_ptr, ginv_ptr, wb_ptr,
 
 @triton.jit
 def flow_solve_kernel(c_ptr, flow_in_ptr, flow_out_ptr, fw_ptr, H, W, H_pad, W_pad, RAD,
-                      s_c_b, s_f_b,
+                      s_c_b, s_f_in_b, s_f_out_b,
                       WIN: tl.constexpr, BH: tl.constexpr, BW: tl.constexpr):
     pid_h = tl.program_id(0)
     pid_w = tl.program_id(1)
@@ -129,8 +129,8 @@ def flow_solve_kernel(c_ptr, flow_in_ptr, flow_out_ptr, fw_ptr, H, W, H_pad, W_p
     pw = gw + RAD
 
     c_ptr_b = c_ptr + pid_b * s_c_b
-    flow_in_ptr_b = flow_in_ptr + pid_b * s_f_b
-    flow_out_ptr_b = flow_out_ptr + pid_b * s_f_b
+    flow_in_ptr_b = flow_in_ptr + pid_b * s_f_in_b
+    flow_out_ptr_b = flow_out_ptr + pid_b * s_f_out_b
 
     A11_sum = tl.zeros((BH, BW), dtype=tl.float32)
     A12_sum = tl.zeros((BH, BW), dtype=tl.float32)
@@ -244,7 +244,6 @@ class FarnebackTriton:
         H_pad = H_pad_bh + 2 * RAD
         W_pad = W_pad_bw + 2 * RAD
 
-        # Zero-pad to eliminate all boundary masks in the kernel loop
         coeffs_pad = F.pad(coeffs, (RAD, RAD + W_pad_bw - W, RAD, RAD + H_pad_bh - H), mode='constant', value=0.0)
         flow_in_pad = F.pad(flow_in, (RAD, RAD + W_pad_bw - W, RAD, RAD + H_pad_bh - H), mode='constant', value=0.0)
         
@@ -253,7 +252,7 @@ class FarnebackTriton:
         
         flow_solve_kernel[grid](
             coeffs_pad, flow_in_pad, flow_out, self.fw, H, W, H_pad, W_pad, RAD,
-            coeffs_pad.stride(0), flow_in_pad.stride(0),
+            coeffs_pad.stride(0), flow_in_pad.stride(0), flow_out.stride(0),
             WIN=self.winsize, BH=BH, BW=BW, num_warps=8
         )
         return flow_out
