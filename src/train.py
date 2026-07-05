@@ -94,12 +94,14 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     attent_mask_model_out = model(moire_lp)
     returned_mask = from_log_polar(attent_mask_model_out, image_shape=(H, W))
 
+    # protect the dc mask
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = (pixel_space_r < 8.0).float()
 
     real_part = returned_mask[:, 0:1] * (1 - dc_protect) + dc_protect
     imag_part = returned_mask[:, 1:2] * (1 - dc_protect)
 
+    # inject hermiterian symmetry for ifft
     complex_mask = torch.complex(real_part, imag_part)
     complex_mask_sym = torch.conj(torch.flip(complex_mask, dims=[-2, -1]))
     attentuation_mask = 0.5 * (complex_mask + complex_mask_sym)
@@ -121,6 +123,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     if call_loss:
         clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
 
+        # reuse normalization to be on the same scale
         clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
         clean_img_lp = to_log_polar(clean_img_mag)
 
