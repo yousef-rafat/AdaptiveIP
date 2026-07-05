@@ -71,12 +71,14 @@ class MirageDataset(torch.utils.data.Dataset):
         limit_ram = int((1024 ** 3) * ram_cache_gigs)
 
         def process_single(i):
-            img, noise = self.handle_data(i, crop=True)
-            if img is None:
+            img, noise = self.file_paths[i]
+            try:
+                with open(img, "rb") as f1, open(noise, "rb") as f2:
+                    img = f1.read()
+                    noise = f2.read()
+                return img, noise
+            except Exception:
                 return None
-            img = (img * 255).astype(np.uint8)
-            noise = (noise * 255).astype(np.uint8)
-            return img, noise
 
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
             for i, result in enumerate(executor.map(process_single, range(only_load))):
@@ -84,7 +86,7 @@ class MirageDataset(torch.utils.data.Dataset):
                     continue
                 img, noise = result
 
-                pair_bytes = img.nbytes + noise.nbytes
+                pair_bytes = len(img) + len(noise)
 
                 if pair_bytes < limit_ram:
                     with open(os.path.join(self._cache_dir, f"{i}_1.jpg"), "wb") as f:
@@ -101,10 +103,7 @@ class MirageDataset(torch.utils.data.Dataset):
             self._turbo = turbojpeg.TurboJPEG()
         return self._turbo
 
-    def _load_and_crop(self, path, crop=False, dims = None):
-        with open(path, "rb") as f:
-            img = f.read()
-
+    def _load_and_crop(self, img, crop=True, dims = None):
         turbo_jpeg = self._get_turbo()
         w, h, _, _ = turbo_jpeg.decode_header(img)
         if w >= self.size and h >= self.size and crop:
@@ -122,7 +121,7 @@ class MirageDataset(torch.utils.data.Dataset):
 
         return np.array(img), dims
         
-    def _load_and_crop_video(self, path, crop=False, dims=None):
+    def _load_and_crop_video(self, path, crop=True, dims=None):
         vid = extract_video_av(path)
         vid = vid.float()
 
@@ -146,16 +145,24 @@ class MirageDataset(torch.utils.data.Dataset):
 
         return vid, dims
     
-    def handle_data(self, idx, dims=None, crop=False):
-        path1, path2 = self.file_paths[idx]
+    def handle_data(self, idx, dims=None, crop=True):
+        p1 = os.path.join(self._cache_dir, f"{idx}_1.jpg")
+        p2 = os.path.join(self._cache_dir, f"{idx}_2.jpg")
+        if not os.path.exists(p1):
+            p1, p2 = self.file_paths[idx]
+        
+        with open(p1, "rb") as f1, open(p2, "rb") as f2:
+            b1 = f1.read()
+            b2 = f2.read()
+
         if self.is_video:
-            img, dims = self._load_and_crop_video(path1, crop=crop, dims=dims)
-            img2, _ = self._load_and_crop_video(path2, crop=crop, dims=dims)
+            img, dims = self._load_and_crop_video(b1, crop=crop, dims=dims)
+            img2, _ = self._load_and_crop_video(b2, crop=crop, dims=dims)
             if img is None:
                 return None, None
         else:
-            img, dims = self._load_and_crop(path1, crop=crop, dims=dims)
-            img2, _ = self._load_and_crop(path2, crop=crop, dims=dims)
+            img, dims = self._load_and_crop(b1, crop=crop, dims=dims)
+            img2, _ = self._load_and_crop(b2, crop=crop, dims=dims)
             img, img2 = np.expand_dims(img, axis=0), np.expand_dims(img2, axis=0)
         return img, img2
 
@@ -188,16 +195,15 @@ class MirageDataset(torch.utils.data.Dataset):
 class NormalDataset(MirageDataset):
     def __getitem__(self, idx):
 
-        if f"{idx}" in self._ram_cache:
-            with open(self._cache_dir, f"{idx}_1.jpg", "rb") as f:
-                img = f.read()
-            with open(self._cache_dir, f"{idx}_2.jpg", "rb") as f:
-                noise = f.read()
-        else:
-            img, noise = self.handle_data(idx, crop=True)
+        img, noise = self.handle_data(idx, crop=True)
 
         if img is None:
             return None, None
+        
+        # horizontal flip
+        if np.random.rand() > 0.5:
+            img = img[:, :, ::-1, :]
+            noise = noise[:, :, ::-1, :]
 
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
