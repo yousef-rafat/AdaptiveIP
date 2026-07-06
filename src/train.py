@@ -319,6 +319,9 @@ def train(is_video = False):
             best_val_loss = val_loss_w
             if (local_rank==0):
                 save_file(model.module.state_dict(), "model_best.safetensors")
+        else:
+            if (local_rank==0):
+                print("model getting worse", flush=True)
 
     if local_rank == 0:
         plot_final_results(cleaned_img, clean_img, noisy_img)
