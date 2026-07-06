@@ -1,8 +1,7 @@
-import torch
 import torch.nn as nn
 
 class ConvBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, stride=1, dilation=1, padding=1, groups=4):
+    def __init__(self, in_ch, out_ch, stride=1, dilation=1, padding=1, groups=4, dropout=0.1):
         super().__init__()
         # Ensure group norm divisor matches channel size
         g = max(1, next(d for d in range(min(groups, out_ch), 0, -1) if out_ch % d == 0))
@@ -11,6 +10,7 @@ class ConvBlock(nn.Module):
             nn.Conv2d(in_ch, out_ch, 3, stride=stride, padding=padding, dilation=dilation, bias=False),
             nn.GroupNorm(g, out_ch),
             nn.GELU(),
+            nn.Dropout2d(dropout)
         )
 
     def forward(self, x):
@@ -29,7 +29,6 @@ class SpectralAttenuationNet(nn.Module):
         self.conv6 = ConvBlock(base_ch, base_ch, dilation=1, padding=1)
         
         self.out_conv = nn.Conv2d(base_ch, 2, kernel_size=3, padding=1)
-        self.dropout = nn.Dropout2d(0.2)
         
         self._init_weights()
     
@@ -57,6 +56,5 @@ class SpectralAttenuationNet(nn.Module):
         x = self.conv5(x)
         x = self.conv6(x)
         
-        x = self.dropout(x)
         H = self.out_conv(x)
         return H
