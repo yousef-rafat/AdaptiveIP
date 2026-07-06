@@ -221,7 +221,7 @@ def train(is_video = False):
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler)
 
     num_epochs = 5
-    optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=5e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 

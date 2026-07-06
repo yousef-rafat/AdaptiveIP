@@ -200,10 +200,16 @@ class NormalDataset(MirageDataset):
         if img is None:
             return None, None
         
-        # random brightness
-        if np.random.rand() > 0.5:
-            beta = np.random.uniform(-0.05, 0.05)
-            img = np.clip(img + beta * 255.0, 0, 255)
+        # random brightness and constrast
+        if torch.rand(1).item() > 0.5:
+            alpha = torch.empty(1).uniform_(0.9, 1.1).item()
+            beta = torch.empty(1).uniform_(-0.05, 0.05).item()
+
+            alpha_scaled = int(alpha * 128)
+            beta_scaled = int(beta * 255)
+
+            img = torch.clamp(((img.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
+            noise = torch.clamp(((noise.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
 
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
