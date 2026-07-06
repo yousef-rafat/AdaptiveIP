@@ -23,7 +23,7 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None, device="cuda", world_size=1, local_rank=0):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None, device="cuda", world_size=1, local_rank=0, agument=True):
         self.dir = dir
         self.size = size
         self.device = device
@@ -31,6 +31,7 @@ class MirageDataset(torch.utils.data.Dataset):
         self.local_rank = local_rank
         self.is_video = is_video
         self.seq_len = seq_len
+        self.agument = agument
         self.no_moire_percentage = no_moire_percentage
         self._turbo = None
 
@@ -203,20 +204,21 @@ class NormalDataset(MirageDataset):
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
         
-        # random brightness and constrast
-        if torch.rand(1).item() > 0.5:
-            alpha = torch.empty(1).uniform_(0.9, 1.1).item()
-            beta = torch.empty(1).uniform_(-0.05, 0.05).item()
+        if self.agument:
+            # random brightness and constrast
+            if torch.rand(1).item() > 0.5:
+                alpha = torch.empty(1).uniform_(0.9, 1.1).item()
+                beta = torch.empty(1).uniform_(-0.05, 0.05).item()
 
-            alpha_scaled = int(alpha * 128)
-            beta_scaled = int(beta * 255)
+                alpha_scaled = int(alpha * 128)
+                beta_scaled = int(beta * 255)
 
-            img = torch.clamp(((img.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
-            noise = torch.clamp(((noise.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
-        
-        # horizontal flip
-        if np.random.rand() > 0.5:
-            img = torch.flip(img, dims=[3])
-            noise = torch.flip(noise, dims=[3])
+                img = torch.clamp(((img.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
+                noise = torch.clamp(((noise.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
+            
+            # horizontal flip
+            if np.random.rand() > 0.5:
+                img = torch.flip(img, dims=[3])
+                noise = torch.flip(noise, dims=[3])
 
         return img, noise

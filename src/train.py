@@ -210,8 +210,8 @@ def train(is_video = False):
         static_graph=False
     )
 
-    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank)
-    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11, world_size=world_size, local_rank=local_rank)
+    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
+    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11, world_size=world_size, local_rank=local_rank, agument=False)
 
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
     val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False)
@@ -220,8 +220,8 @@ def train(is_video = False):
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler)
 
-    num_epochs = 5
-    optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4, weight_decay=1e-3)
+    num_epochs = 60
+    optimizer = torch.optim.AdamW(model.parameters(), lr = 5e-4, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
