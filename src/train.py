@@ -224,14 +224,15 @@ def train(is_video = False):
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
-    num_epochs = 60
+    num_epochs = 30
     optimizer = torch.optim.AdamW(model.parameters(), lr = 5e-4, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
-    num_of_vals = 10
+    num_of_vals = 50
     noop_val_loss = 0
     noop_calc_done = False
+    best_val_loss = None
     ema_mean = ema_loss = 0.95
     accum_grad = 4
 
@@ -307,10 +308,17 @@ def train(is_video = False):
                 if i == num_of_vals:
                     break
             # no-op is a baseline
+            val_loss_w = val_loss / num_of_vals
             if local_rank == 0:
-                print(f"Val Loss: {val_loss / num_of_vals}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
+                print(f"Val Loss: {val_loss_w}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
             noop_calc_done = True
         model.train()
+
+        # early stop
+        if best_val_loss is None or val_loss_w < best_val_loss:
+            best_val_loss = val_loss_w
+            if (local_rank==0):
+                save_file(model.module.state_dict(), "model_best.safetensors")
 
     if local_rank == 0:
         plot_final_results(cleaned_img, clean_img, noisy_img)
