@@ -29,6 +29,7 @@ class SpectralAttenuationNet(nn.Module):
         self.conv6 = ConvBlock(base_ch, base_ch, dilation=1, padding=1)
         
         self.out_conv = nn.Conv2d(base_ch, 2, kernel_size=3, padding=1)
+        self.dropout = nn.Dropout2d(0.2)
         
         self._init_weights()
     
@@ -56,5 +57,6 @@ class SpectralAttenuationNet(nn.Module):
         x = self.conv5(x)
         x = self.conv6(x)
         
+        x = self.dropout(x)
         H = self.out_conv(x)
         return H

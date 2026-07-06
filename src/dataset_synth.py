@@ -199,6 +199,11 @@ class NormalDataset(MirageDataset):
 
         if img is None:
             return None, None
+        
+        # random brightness
+        if np.random.rand() > 0.5:
+            beta = np.random.uniform(-0.05, 0.05)
+            img = np.clip(img + beta * 255.0, 0, 255)
 
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
