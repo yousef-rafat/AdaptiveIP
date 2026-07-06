@@ -211,14 +211,18 @@ def train(is_video = False):
     )
 
     dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
-    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, only_load=11, world_size=world_size, local_rank=local_rank, agument=False)
+    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, ram_cache_gigs=0.0, world_size=world_size, local_rank=local_rank, agument=False)
+
+    # determinisim for val dataset
+    generator = torch.Generator()
+    generator.manual_seed(42)
 
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
-    val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False)
+    val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False, seed=42)
 
     dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, sampler=train_sampler)
-    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler)
+    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
     num_epochs = 60
     optimizer = torch.optim.AdamW(model.parameters(), lr = 5e-4, weight_decay=1e-3)
@@ -244,7 +248,6 @@ def train(is_video = False):
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
-        val_sampler.set_epoch(epoch)
 
         for i, (clean_img, noisy_img) in enumerate(dataset):
 

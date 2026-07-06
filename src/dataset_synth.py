@@ -23,10 +23,9 @@ def extract_video_av(path):
     return np.stack(frames)
 
 class MirageDataset(torch.utils.data.Dataset):
-    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, only_load=None, device="cuda", world_size=1, local_rank=0, agument=True):
+    def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, world_size=1, local_rank=0, agument=True):
         self.dir = dir
         self.size = size
-        self.device = device
         self.world_size = world_size
         self.local_rank = local_rank
         self.is_video = is_video
@@ -51,9 +50,8 @@ class MirageDataset(torch.utils.data.Dataset):
         self.file_paths = list(zip(iterator, iterator))
         self._cache_dir = "/dev/shm/mirage_cache"
 
-        self._ram_cache = {}
-        only_load = only_load if only_load is not None else len(self.file_paths)
-        self._create_ram_cache(ram_cache_gigs, only_load)
+        if ram_cache_gigs != 0.0:
+            self._create_ram_cache(ram_cache_gigs)
 
         if dist.is_initialized() and self.world_size > 1:
             dist.barrier()
@@ -61,7 +59,7 @@ class MirageDataset(torch.utils.data.Dataset):
     def __len__(self):
         return len(self.file_paths)
 
-    def _create_ram_cache(self, ram_cache_gigs, only_load):
+    def _create_ram_cache(self, ram_cache_gigs):
         if self.local_rank != 0:
             return
         
@@ -82,7 +80,7 @@ class MirageDataset(torch.utils.data.Dataset):
                 return None
 
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-            for i, result in enumerate(executor.map(process_single, range(only_load))):
+            for i, result in enumerate(executor.map(process_single, range(len(self.file_paths)))):
                 if result is None:
                     continue
                 img, noise = result
@@ -110,8 +108,8 @@ class MirageDataset(torch.utils.data.Dataset):
         if w >= self.size and h >= self.size and crop:
             if dims is None:
                 MCU = 16
-                x = np.random.randint(0, (w - self.size) // MCU) * MCU
-                y = np.random.randint(0, (h - self.size) // MCU) * MCU
+                x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
+                y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
             else:
                 x, y = dims
 
