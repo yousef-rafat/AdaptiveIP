@@ -297,6 +297,8 @@ def train(is_video = False):
                 clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
                 noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
 
+                noisy_img = extract_apply_moire(clean_img, noisy_img, device)
+
                 output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
                 cleaned_img = output.clean_img
 
