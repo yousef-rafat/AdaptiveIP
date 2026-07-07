@@ -261,7 +261,7 @@ def train(is_video = False):
             # NOTE: the datasets with synth (img, noise) pairs create images with different
             # details, high-level frequencies that confuses the model in training
             # solution is to create an image of img = gt + extracted_noise
-            clean_img = extract_apply_moire(clean_img, noisy_img, device)
+            noisy_img = extract_apply_moire(clean_img, noisy_img, device)
 
             output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
             loss = output.loss
@@ -319,9 +319,6 @@ def train(is_video = False):
             best_val_loss = val_loss_w
             if (local_rank==0):
                 save_file(model.module.state_dict(), "model_best.safetensors")
-        else:
-            if (local_rank==0):
-                print("model getting worse", flush=True)
 
     if local_rank == 0:
         plot_final_results(cleaned_img, clean_img, noisy_img)
