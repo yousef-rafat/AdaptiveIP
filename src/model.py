@@ -40,7 +40,7 @@ class ConvBlock(nn.Module):
 
 
 class SpectralAttenuationNet(nn.Module):
-    def __init__(self, in_ch=3, base_ch=48, separable=True):
+    def __init__(self, in_ch=3, base_ch=128, separable=True):
         super().__init__()
         
         self.conv1 = ConvBlock(in_ch, base_ch, dilation=1, padding=1, separable=False)

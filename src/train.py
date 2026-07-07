@@ -36,15 +36,17 @@ def mirage_loss_function(
         content_weight = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
     
     # sparse_loss
-    real_dev = raw_lp_mask[:, 0:1] - 1.0
-    imag_dev = raw_lp_mask[:, 1:2]
-    deviation_mag = torch.sqrt(real_dev**2 + imag_dev**2 + 1e-8)
+    log_mag_dev = raw_lp_mask[:, 0:1] - 0.69315  # target is ln(2) ≈ 0.69315 (Magnitude 1.0)
+    sin_dev     = raw_lp_mask[:, 1:2] - 0.0      # target is 0.0
+    cos_dev     = raw_lp_mask[:, 2:3] - 1.0      # target is 1.0
+
+    deviation_mag = torch.sqrt(log_mag_dev**2 + sin_dev**2 + cos_dev**2 + 1e-8)
     sparse_loss = (deviation_mag * content_weight).mean()
 
     loss_temp = 0.0
     if is_video:
         dim = moire_lp.size(-1)
-        H_mask = raw_lp_mask.view(B, T, 2, dim, dim)
+        H_mask = raw_lp_mask.view(B, T, 3, dim, dim)
         current_mask = H_mask[:, 1:] # frames: [1, 2]
         prev_mask = H_mask[:, :-1] # frames: [0, 1]
         loss_temp = F.l1_loss(current_mask, prev_mask) * alpha_temporal
@@ -183,7 +185,7 @@ def train(is_video = False):
         data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
         val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
-    model = SpectralAttenuationNet(in_ch=3, base_ch=48)
+    model = SpectralAttenuationNet(in_ch=3, base_ch=128)
 
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
