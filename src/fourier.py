@@ -17,12 +17,12 @@ def fft2(img):
         img = img.unsqueeze(0)
     
     f = torch.fft.fft2(img, dim = (-2, -1))
-    f = torch.fft.fftshift(f, dim = -2)
+    f = torch.fft.fftshift(f, dim = (-2, -1))
 
     return f
 
 def ifft2(img):
-    f = torch.fft.ifftshift(img, dim = -2)
+    f = torch.fft.ifftshift(img, dim = (-2, -1))
     f = torch.fft.ifft2(f, dim = (-2, -1))
     return f.real
 
@@ -221,3 +221,22 @@ def extract_apply_moire(gt, moire, device):
     noise = moire_warped - gt
     noise = noise - noise.mean()
     return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
+
+def reconstruct_cartesian_mask(model_output, image_shape):
+    out = from_log_polar(model_output, image_shape)
+
+    log_mag = out[:, 0:1]
+    sin = out[:, 1:2]
+    cos = out[:, 2:3]
+
+    # log-mag -> mag
+    r_mag = torch.expm1(torch.clamp(log_mag, max=15.0))
+
+    # get the phase
+    r_phase = torch.atan2(sin, cos)
+
+    complex_mask = torch.complex(
+        r_mag * torch.cos(r_phase), 
+        r_mag * torch.sin(r_phase)
+    )
+    return complex_mask

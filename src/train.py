@@ -10,7 +10,7 @@ from dataset_synth import NormalDataset
 from model import SpectralAttenuationNet
 from fourier import extract_apply_moire
 from safetensors.torch import save_file, load_file
-from fourier import fft2, ifft2, to_log_polar, from_log_polar
+from fourier import fft2, ifft2, to_log_polar, reconstruct_cartesian_mask
 
 @dataclass
 class MirageReturn:
@@ -60,7 +60,6 @@ def get_dc_mask(H, W, device):
         xs = torch.linspace(-1, 1, W, device=device)
         yy, xx = torch.meshgrid(ys, xs, indexing='ij')
         pixel_space_r = torch.sqrt((xx * W/2) ** 2 + (yy * H/2) ** 2).unsqueeze(0).unsqueeze(0)
-         # could increase to 12?
         _cache["dc_mask"] = pixel_space_r
     else:
         pixel_space_r = _cache["dc_mask"]
@@ -92,17 +91,15 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     moire_lp = to_log_polar(moire_fft_mag)
 
     attent_mask_model_out = model(moire_lp)
-    returned_mask = from_log_polar(attent_mask_model_out, image_shape=(H, W))
+    returned_mask = reconstruct_cartesian_mask(attent_mask_model_out, image_shape=(H, W))
 
     # protect the dc mask
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = (pixel_space_r < 8.0).float()
 
-    real_part = returned_mask[:, 0:1] * (1 - dc_protect) + dc_protect
-    imag_part = returned_mask[:, 1:2] * (1 - dc_protect)
+    complex_mask = returned_mask * (1 - dc_protect) + dc_protect
 
     # inject hermiterian symmetry for ifft
-    complex_mask = torch.complex(real_part, imag_part)
     complex_mask_sym = torch.conj(torch.flip(complex_mask, dims=[-2, -1]))
     attentuation_mask = 0.5 * (complex_mask + complex_mask_sym)
 
