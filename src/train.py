@@ -2,6 +2,7 @@ import os
 import torch
 import tarfile
 import urllib.request
+from soap import SOAP
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
 import torch.distributed as dist
@@ -224,7 +225,7 @@ def train(is_video = False):
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
     num_epochs = 30
-    optimizer = torch.optim.AdamW(model.parameters(), lr = 5e-4, weight_decay=1e-3)
+    optimizer = SOAP(model.parameters(), lr=3e-3, weight_decay=1e-3)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
@@ -233,7 +234,7 @@ def train(is_video = False):
     noop_calc_done = False
     best_val_loss = None
     ema_mean = ema_loss = 0.95
-    accum_grad = 4
+    accum_grad = 1
 
     if local_rank == 0:
         print("started training")
