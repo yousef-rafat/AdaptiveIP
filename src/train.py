@@ -17,17 +17,28 @@ from fourier import fft2, ifft2, to_log_polar, reconstruct_cartesian_mask
 class MirageReturn:
     clean_img: torch.Tensor
     mask_mean: int
+    mask_std: int
     loss: torch.Tensor = None
     
 def mirage_loss_function(
-        restored_fft, clean_fft, raw_lp_mask, moire_lp, B, T, clean_batch, img_updated, alpha_temporal = 0.01, is_video=False
+        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, clean_batch, img_updated, alpha_temporal = 0.01, is_video=False
     ):
 
     pixel_loss = F.l1_loss(clean_batch, img_updated)
     mag_loss = F.l1_loss(
         torch.log(torch.abs(restored_fft) + 1e-8), torch.log(torch.abs(clean_fft) + 1e-8)
     )
-    loss = pixel_loss + mag_loss
+
+    with torch.no_grad():
+        log_excess = (moire_lp - clean_img_lp).clamp(min=0.0)
+        log_excess = log_excess / (log_excess.amax(dim=(-2, -1), keepdim=True) + 1e-8)
+        
+        penalty_mask = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
+    
+    z = raw_lp_mask[:, 0:1]
+    sparse_loss = (torch.abs(z) * penalty_mask).mean()
+    
+    loss = pixel_loss + mag_loss + sparse_loss
 
     loss_temp = 0.0
     if is_video:
@@ -106,12 +117,21 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
     loss = None
     if call_loss:
+        clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
+
+        # reuse normalization to be on the same scale
+        clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
+        clean_img_lp = to_log_polar(clean_img_mag)
+
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
-            B, T, clean_batch, img_updated, is_video=is_video
+            clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
         )
 
-    return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=attentuation_mask.mean().item())
+
+    mean = attentuation_mask.mean().item()
+    std = attentuation_mask.abs().std().item()
+    return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
 
 
 def download_imagenet(dest_dir="./data"):
@@ -212,7 +232,7 @@ def train(is_video = False):
     noop_val_loss = 0
     noop_calc_done = False
     best_val_loss = None
-    ema_mean = ema_loss = 0.95
+    ema_std = ema_mean = ema_loss = 0.95
     accum_grad = 1
 
     if local_rank == 0:
@@ -225,6 +245,7 @@ def train(is_video = False):
 
         smoothed_loss = None
         smoothed_mean = None
+        smoothed_std = None
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
@@ -256,12 +277,14 @@ def train(is_video = False):
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
                 smoothed_mean = output.mask_mean
+                smoothed_std = output.mask_std
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
                 smoothed_mean = smoothed_mean * ema_mean + (1 - ema_mean) * output.mask_mean
+                smoothed_std = smoothed_std * ema_std + (1 - ema_std) * output.mask_std
 
         if local_rank == 0:
-            print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}", flush=True)
+            print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f} | Smoothed STD: {smoothed_std:.5f}", flush=True)
 
         scheduler.step()
 
@@ -275,8 +298,6 @@ def train(is_video = False):
 
                 clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
                 noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
-
-                noisy_img = extract_apply_moire(clean_img, noisy_img, device)
 
                 output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
                 cleaned_img = output.clean_img
