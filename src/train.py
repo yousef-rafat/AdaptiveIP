@@ -173,6 +173,22 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
 
     plt.savefig("compare.png")
 
+def split_decay(model, weight_decay):
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim <= 1 or "bias" in name or "norm" in name:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+        
+    groups = [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0}
+    ]
+    return groups
+
 def train(is_video = False):
 
     world_size = int(os.environ["WORLD_SIZE"])
@@ -224,7 +240,7 @@ def train(is_video = False):
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
     num_epochs = 30
-    optimizer = SOAP(model.parameters(), lr=3e-3, weight_decay=1e-3)
+    optimizer = SOAP(split_decay(model, weight_decay=1e-3), lr=3e-3)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
