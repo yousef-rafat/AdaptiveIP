@@ -178,7 +178,7 @@ def split_decay(model, weight_decay):
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim <= 1 or "bias" in name or "norm" in name:
+        if p.ndim <= 1 or "bias" in name or "norm" in name or "out_conv" in name:
             no_decay.append(p)
         else:
             decay.append(p)
