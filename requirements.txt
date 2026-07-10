@@ -3,4 +3,3 @@ torch
 scipy
 colour-demosaicing
 PyTurboJPEG
-opencv-python
