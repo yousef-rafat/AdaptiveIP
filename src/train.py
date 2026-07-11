@@ -19,9 +19,9 @@ class MirageReturn:
     mask_mean: int
     mask_std: int
     loss: torch.Tensor = None
-    
+
 def mirage_loss_function(
-        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, clean_batch, img_updated, alpha_temporal = 0.01, is_video=False
+        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, clean_batch, img_updated, model, alpha_temporal = 0.01, is_video=False
     ):
 
     pixel_loss = F.l1_loss(clean_batch, img_updated)
@@ -35,10 +35,20 @@ def mirage_loss_function(
         
         penalty_mask = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
     
-    z = raw_lp_mask[:, 0:1]
-    sparse_loss = (torch.abs(z) * penalty_mask).mean()
-    
-    loss = pixel_loss + mag_loss + sparse_loss
+    log_mag = raw_lp_mask[:, 0:1]
+    r_mag = torch.exp(torch.clamp(log_mag, max=0.0))
+    sparse_loss = ((1.0 - r_mag) * penalty_mask).mean()
+
+    log_vars = model.log_vars
+    p1 = torch.exp(-log_vars[0])
+    p2 = torch.exp(-log_vars[1])
+    p3 = torch.exp(-log_vars[2])
+
+    loss = (
+        p1 * 0.5 * pixel_loss + log_vars[0] + 
+        p2 * 0.5 * mag_loss + log_vars[1] + 
+        p3 * 0.5 * sparse_loss + log_vars[2]
+    )
 
     loss_temp = 0.0
     if is_video:
@@ -240,7 +250,7 @@ def train(is_video = False):
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
     num_epochs = 30
-    optimizer = SOAP(split_decay(model, weight_decay=1e-3), lr=3e-3)
+    optimizer = SOAP(split_decay(model, weight_decay=1e-3), lr=5e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
@@ -287,6 +297,7 @@ def train(is_video = False):
             loss.backward()
 
             if ((i + 1) % accum_grad) == 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
                 optimizer.zero_grad()
 

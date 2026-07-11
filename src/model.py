@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 
 class ConvBlock(nn.Module):
@@ -52,6 +53,7 @@ class SpectralAttenuationNet(nn.Module):
         self.conv6 = ConvBlock(base_ch, base_ch, dilation=1, padding=1, separable=separable)
 
         self.out_conv = nn.Conv2d(base_ch, 3, kernel_size=3, padding=1)
+        self.log_vars = nn.Parameter(torch.zeros(3))
         
         self._init_weights()
     

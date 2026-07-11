@@ -22,6 +22,18 @@ def extract_video_av(path):
     container.close()
     return np.stack(frames)
 
+def _has_enough_moire(noise, clean, threshold=15, min_edge_ratio=0.02):
+    diff = noise.astype(np.int16) - clean.astype(np.int16)
+    diff_gray = np.abs(diff).sum(axis=-1)
+
+    grad_x = np.abs(diff_gray[:, 1:] - diff_gray[:, :-1])
+    grad_y = np.abs(diff_gray[1:, :] - diff_gray[:-1, :])
+
+    edges = np.count_nonzero(grad_x > threshold) + np.count_nonzero(grad_y > threshold)
+    total_pixels = grad_x.size + grad_y.size
+
+    return edges > int(total_pixels * min_edge_ratio)
+
 class MirageDataset(torch.utils.data.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, world_size=1, local_rank=0, agument=True):
         self.dir = dir
@@ -203,17 +215,6 @@ class NormalDataset(MirageDataset):
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
         
         if self.agument:
-            # random brightness and constrast
-            if torch.rand(1).item() > 0.5:
-                alpha = torch.empty(1).uniform_(0.9, 1.1).item()
-                beta = torch.empty(1).uniform_(-0.05, 0.05).item()
-
-                alpha_scaled = int(alpha * 128)
-                beta_scaled = int(beta * 255)
-
-                img = torch.clamp(((img.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
-                noise = torch.clamp(((noise.short() * alpha_scaled) >> 7) + beta_scaled, 0, 255).byte()
-            
             # horizontal flip
             if np.random.rand() > 0.5:
                 img = torch.flip(img, dims=[3])
