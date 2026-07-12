@@ -6,7 +6,9 @@ import shutil
 import logging
 import turbojpeg
 import numpy as np
+from numba import prange, njit
 import torch.distributed as dist
+from scipy.ndimage import gaussian_filter
 from fourier import synthesize_physical_moire
 from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
@@ -22,26 +24,155 @@ def extract_video_av(path):
     container.close()
     return np.stack(frames)
 
+@njit(parallel=True, cache=True)
 def rgb_to_gray_fast_int(rgb_img):
-    # fixed point math on cpu
-    r = rgb_img[..., 0].astype(np.uint32)
-    g = rgb_img[..., 1].astype(np.uint32)
-    b = rgb_img[..., 2].astype(np.uint32)
-    gray = (r * 77 + g * 150 + b * 29) >> 8
-    return gray.astype(np.uint8)
+    H, W, _ = rgb_img.shape
+    gray = np.empty((H, W), dtype=np.uint8)
+    for i in prange(H):
+        for j in range(W):
+            r = np.uint32(rgb_img[i, j, 0])
+            g = np.uint32(rgb_img[i, j, 1])
+            b = np.uint32(rgb_img[i, j, 2])
+            gray[i, j] = np.uint8((r * 77 + g * 150 + b * 29) >> 8)
+    return gray
+
+@njit(cache=True)
+def _spectral_prominence_numba(mag, min_wavelength, max_wavelength, peak_radius=2, ring_radius=6):
+    size = mag.shape[0]
+    cy, cx = size // 2, size // 2
+    
+    r_min_sq = (size / max_wavelength) ** 2
+    r_max_sq = (size / min_wavelength) ** 2
+    
+    max_ratio = 0.0
+    
+    for y in range(size):
+        for x in range(size):
+            dy = y - cy
+            dx = x - cx
+            dist_sq = dy*dy + dx*dx
+            
+            # Check if inside the frequency band we care about
+            if dist_sq >= r_min_sq and dist_sq <= r_max_sq:
+                val = mag[y, x]
+                
+                # replicaes maximum filter
+                is_peak = True
+                for wy in range(-peak_radius, peak_radius + 1):
+                    for wx in range(-peak_radius, peak_radius + 1):
+                        ny = y + wy
+                        nx = x + wx
+                        if 0 <= ny < size and 0 <= nx < size:
+                            if mag[ny, nx] > val:
+                                is_peak = False
+                                break
+                    if not is_peak:
+                        break
+                
+                if is_peak:
+                    # replicates uniform_filter
+                    ring_sum = 0.0
+                    ring_count = 0
+                    for wy in range(-ring_radius, ring_radius + 1):
+                        for wx in range(-ring_radius, ring_radius + 1):
+                            ny = y + wy
+                            nx = x + wx
+                            if 0 <= ny < size and 0 <= nx < size:
+                                ring_sum += mag[ny, nx]
+                                ring_count += 1
+                    
+                    ring_avg = ring_sum / ring_count
+                    ratio = val / (ring_avg + 1e-8)
+                    
+                    if ratio > max_ratio:
+                        max_ratio = ratio
+                        
+    return max_ratio
+
+# replaces np.gradient and returns mag.
+@njit(parallel=True, cache=True)
+def _grad_mag_numba(clean_gray):
+    H, W = clean_gray.shape
+    grad_mag = np.zeros((H, W), dtype=np.float32)
+    for i in prange(H):
+        for j in range(W):
+            gx = 0.0
+            gy = 0.0
+            if j > 0 and j < W - 1:
+                gx = (clean_gray[i, j+1] - clean_gray[i, j-1]) * 0.5
+            elif j == 0:
+                gx = clean_gray[i, 1] - clean_gray[i, 0]
+            else:
+                gx = clean_gray[i, W-1] - clean_gray[i, W-2]
+                
+            if i > 0 and i < H - 1:
+                gy = (clean_gray[i+1, j] - clean_gray[i-1, j]) * 0.5
+            elif i == 0:
+                gy = clean_gray[1, j] - clean_gray[0, j]
+            else:
+                gy = clean_gray[H-1, j] - clean_gray[H-2, j]
+                
+            grad_mag[i, j] = np.sqrt(gx*gx + gy*gy)
+    return grad_mag
+
+@njit(parallel=True, cache=True)
+def _calc_energy_numba(diff_gray, flat_mask, textured_mask):
+    H, W = diff_gray.shape
+    flat_sum = 0.0
+    textured_sum = 0.0
+    flat_count = 0
+    textured_count = 0
+    
+    for i in prange(H):
+        for j in range(W):
+            val = diff_gray[i, j]
+            val_sq = val * val
+            if flat_mask[i, j]:
+                flat_sum += val_sq
+                flat_count += 1
+            elif textured_mask[i, j]:
+                textured_sum += val_sq
+                textured_count += 1
+                
+    if flat_count < 50 or textured_count < 50:
+        return 1.0
+        
+    flat_energy = flat_sum / flat_count
+    textured_energy = textured_sum / textured_count
+    return min(flat_energy / (textured_energy + 1e-8), 1.0)
 
 
-def _has_enough_moire(img, noise, threshold=12, min_edge_ratio=0.01):
-    diff = np.abs(noise.astype(np.uint16) - img.astype(np.uint16)).astype(np.uint8)
-    gray = rgb_to_gray_fast_int(diff)
+def _has_enough_moire(clean_rgb, noise_rgb,
+                            min_wavelength=4, max_wavelength=40,
+                            prom_threshold=6.0,
+                            independence_threshold=0.4):
+    # uses spectral prominence and indendence ratio with energy calculate
+    # and indepedent ratio to calculate if the crop has enough high-energy moire
 
-    grad_x = np.abs(gray[:, 1:] - gray[:, :-1])
-    grad_y = np.abs(gray[1:, :] - gray[:-1, :])
+    # get grays
+    diff = np.abs(noise_rgb.astype(np.int16) - clean_rgb.astype(np.int16)).astype(np.uint8)
+    diff_gray = rgb_to_gray_fast_int(diff).astype(np.float32)
+    clean_gray = rgb_to_gray_fast_int(clean_rgb).astype(np.float32)
 
-    edges = np.count_nonzero(grad_x > threshold) + np.count_nonzero(grad_y > threshold)
-    total_pixels = grad_x.size + grad_y.size
+    size = min(diff_gray.shape)
+    diff_crop = diff_gray[:size, :size]
+    
+    fft = np.fft.fftshift(np.fft.fft2(diff_crop))
+    mag = np.abs(fft).astype(np.float32)
+    
+    prom = _spectral_prominence_numba(mag, min_wavelength, max_wavelength)
+    if prom < prom_threshold:
+        return False
 
-    return edges > int(total_pixels * min_edge_ratio)
+    grad_mag = _grad_mag_numba(clean_gray)
+    grad_mag = gaussian_filter(grad_mag, sigma=2.0)
+
+    thresh = np.percentile(grad_mag, 40)
+    flat_mask = grad_mag <= thresh
+    textured_mask = ~flat_mask
+
+    ratio = _calc_energy_numba(diff_gray, flat_mask, textured_mask)
+    return ratio >= independence_threshold  
 
 class MirageDataset(torch.utils.data.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, world_size=1, local_rank=0, agument=True):
@@ -148,7 +279,6 @@ class MirageDataset(torch.utils.data.Dataset):
                 
                 # search for morie
                 if not _has_enough_moire(n_np, c_np):
-                    print("retrying", flush=True)
                     continue
                 else:
                     # save the correct noise and clean for backup
@@ -159,7 +289,6 @@ class MirageDataset(torch.utils.data.Dataset):
                     found = True
                     break            
         if not found:
-            print("[WARNING] No moire found in any of the images. This shouldn't exist in the dataset.", flush=True)
             # fallback in case there's no moire at all in the image (rare case)
             if c_np is None:
                 c_np = self.saved_crop[0]
