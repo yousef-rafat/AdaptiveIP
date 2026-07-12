@@ -1,5 +1,6 @@
 import av
 import os
+import cv2
 import glob
 import torch
 import shutil
@@ -8,7 +9,6 @@ import turbojpeg
 import numpy as np
 from numba import prange, njit
 import torch.distributed as dist
-from scipy.ndimage import gaussian_filter
 from fourier import synthesize_physical_moire
 from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
@@ -36,59 +36,61 @@ def rgb_to_gray_fast_int(rgb_img):
             gray[i, j] = np.uint8((r * 77 + g * 150 + b * 29) >> 8)
     return gray
 
-@njit(cache=True)
-def _spectral_prominence_numba(mag, min_wavelength, max_wavelength, peak_radius=2, ring_radius=6):
-    size = mag.shape[0]
-    cy, cx = size // 2, size // 2
-    
+@njit(parallel=True, cache=True)
+def _spectral_prominence_rfft(mag, size, min_wavelength, max_wavelength, peak_radius=2, ring_radius=6):
+    H, W = mag.shape
+    half = size // 2
+ 
     r_min_sq = (size / max_wavelength) ** 2
     r_max_sq = (size / min_wavelength) ** 2
-    
-    max_ratio = 0.0
-    
-    for y in range(size):
-        for x in range(size):
-            dy = y - cy
-            dx = x - cx
-            dist_sq = dy*dy + dx*dx
-            
-            # Check if inside the frequency band we care about
+ 
+    # per-thread max to make prange reduction safe
+    thread_max = np.zeros(H, dtype=np.float64)
+ 
+    for i in prange(H):
+        f_row = i if i <= half else i - size
+        local_max = 0.0
+        for j in range(W):
+            f_col = j  # rfft2 columns are already non-negative frequencies
+            dist_sq = f_row * f_row + f_col * f_col
             if dist_sq >= r_min_sq and dist_sq <= r_max_sq:
-                val = mag[y, x]
-                
-                # replicaes maximum filter
+                val = mag[i, j]
                 is_peak = True
                 for wy in range(-peak_radius, peak_radius + 1):
+                    ny = i + wy
+                    if ny < 0 or ny >= H:
+                        continue
                     for wx in range(-peak_radius, peak_radius + 1):
-                        ny = y + wy
-                        nx = x + wx
-                        if 0 <= ny < size and 0 <= nx < size:
-                            if mag[ny, nx] > val:
-                                is_peak = False
-                                break
+                        nx = j + wx
+                        if nx < 0 or nx >= W:
+                            continue
+                        if mag[ny, nx] > val:
+                            is_peak = False
+                            break
                     if not is_peak:
                         break
-                
+ 
                 if is_peak:
-                    # replicates uniform_filter
                     ring_sum = 0.0
                     ring_count = 0
                     for wy in range(-ring_radius, ring_radius + 1):
+                        ny = i + wy
+                        if ny < 0 or ny >= H:
+                            continue
                         for wx in range(-ring_radius, ring_radius + 1):
-                            ny = y + wy
-                            nx = x + wx
-                            if 0 <= ny < size and 0 <= nx < size:
-                                ring_sum += mag[ny, nx]
-                                ring_count += 1
-                    
+                            nx = j + wx
+                            if nx < 0 or nx >= W:
+                                continue
+                            ring_sum += mag[ny, nx]
+                            ring_count += 1
                     ring_avg = ring_sum / ring_count
                     ratio = val / (ring_avg + 1e-8)
-                    
-                    if ratio > max_ratio:
-                        max_ratio = ratio
-                        
-    return max_ratio
-
+                    if ratio > local_max:
+                        local_max = ratio
+        thread_max[i] = local_max
+ 
+    return thread_max.max()
+ 
 # replaces np.gradient and returns mag.
 @njit(parallel=True, cache=True)
 def _grad_mag_numba(clean_gray):
@@ -96,25 +98,23 @@ def _grad_mag_numba(clean_gray):
     grad_mag = np.zeros((H, W), dtype=np.float32)
     for i in prange(H):
         for j in range(W):
-            gx = 0.0
-            gy = 0.0
             if j > 0 and j < W - 1:
                 gx = (clean_gray[i, j+1] - clean_gray[i, j-1]) * 0.5
             elif j == 0:
                 gx = clean_gray[i, 1] - clean_gray[i, 0]
             else:
                 gx = clean_gray[i, W-1] - clean_gray[i, W-2]
-                
+ 
             if i > 0 and i < H - 1:
                 gy = (clean_gray[i+1, j] - clean_gray[i-1, j]) * 0.5
             elif i == 0:
                 gy = clean_gray[1, j] - clean_gray[0, j]
             else:
                 gy = clean_gray[H-1, j] - clean_gray[H-2, j]
-                
+ 
             grad_mag[i, j] = np.sqrt(gx*gx + gy*gy)
     return grad_mag
-
+ 
 @njit(parallel=True, cache=True)
 def _calc_energy_numba(diff_gray, flat_mask, textured_mask):
     H, W = diff_gray.shape
@@ -122,7 +122,7 @@ def _calc_energy_numba(diff_gray, flat_mask, textured_mask):
     textured_sum = 0.0
     flat_count = 0
     textured_count = 0
-    
+ 
     for i in prange(H):
         for j in range(W):
             val = diff_gray[i, j]
@@ -133,46 +133,64 @@ def _calc_energy_numba(diff_gray, flat_mask, textured_mask):
             elif textured_mask[i, j]:
                 textured_sum += val_sq
                 textured_count += 1
-                
+ 
     if flat_count < 50 or textured_count < 50:
         return 1.0
-        
+ 
     flat_energy = flat_sum / flat_count
     textured_energy = textured_sum / textured_count
     return min(flat_energy / (textured_energy + 1e-8), 1.0)
-
-
+ 
+ 
+def _gaussian_blur_matched(arr, sigma=2.0):
+    radius = int(4.0 * sigma + 0.5)
+    ksize = 2 * radius + 1
+    return cv2.GaussianBlur(arr, (ksize, ksize), sigmaX=sigma, sigmaY=sigma,
+                             borderType=cv2.BORDER_REFLECT101)
+ 
+ 
 def _has_enough_moire(clean_rgb, noise_rgb,
-                            min_wavelength=4, max_wavelength=40,
-                            prom_threshold=6.0,
-                            independence_threshold=0.4):
+                           min_wavelength=4, max_wavelength=40,
+                           prom_threshold=6.0,
+                           independence_threshold=0.4,
+                           percentile_sample_size=20000,
+                           _rng=np.random.default_rng(0)):
     # uses spectral prominence and indendence ratio with energy calculate
     # and indepedent ratio to calculate if the crop has enough high-energy moire
 
-    # get grays
+    # get gray
     diff = np.abs(noise_rgb.astype(np.int16) - clean_rgb.astype(np.int16)).astype(np.uint8)
     diff_gray = rgb_to_gray_fast_int(diff).astype(np.float32)
     clean_gray = rgb_to_gray_fast_int(clean_rgb).astype(np.float32)
-
+ 
     size = min(diff_gray.shape)
     diff_crop = diff_gray[:size, :size]
-    
-    fft = np.fft.fftshift(np.fft.fft2(diff_crop))
-    mag = np.abs(fft).astype(np.float32)
-    
-    prom = _spectral_prominence_numba(mag, min_wavelength, max_wavelength)
+ 
+    # rfft2 to compute only half of the spectrum
+    fft_r = np.fft.rfft2(diff_crop)
+    mag = np.abs(fft_r).astype(np.float32)
+ 
+    prom = _spectral_prominence_rfft(mag, size, min_wavelength, max_wavelength)
     if prom < prom_threshold:
         return False
-
+ 
     grad_mag = _grad_mag_numba(clean_gray)
-    grad_mag = gaussian_filter(grad_mag, sigma=2.0)
+    grad_mag = _gaussian_blur_matched(grad_mag, sigma=2.0)
+ 
+    # sampled percentile
+    n = grad_mag.size
+    if n > percentile_sample_size:
+        idx = _rng.choice(n, size=percentile_sample_size, replace=False)
+        sample = grad_mag.flat[idx]
+        thresh = np.percentile(sample, 40)
+    else:
+        thresh = np.percentile(grad_mag, 40)
 
-    thresh = np.percentile(grad_mag, 40)
     flat_mask = grad_mag <= thresh
     textured_mask = ~flat_mask
 
     ratio = _calc_energy_numba(diff_gray, flat_mask, textured_mask)
-    return ratio >= independence_threshold  
+    return ratio >= independence_threshold
 
 class MirageDataset(torch.utils.data.Dataset):
     def __init__(self, dir, size=512, is_video=False, seq_len=3, no_moire_percentage=0.15, ram_cache_gigs = 5.0, world_size=1, local_rank=0, agument=True):

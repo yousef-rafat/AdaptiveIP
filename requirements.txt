@@ -4,3 +4,4 @@ scipy
 colour-demosaicing
 PyTurboJPEG
 numba
+opencv-python
