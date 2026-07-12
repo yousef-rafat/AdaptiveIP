@@ -297,7 +297,6 @@ def train(is_video = False):
             loss.backward()
 
             if ((i + 1) % accum_grad) == 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
                 optimizer.zero_grad()
 

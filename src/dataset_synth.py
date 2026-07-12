@@ -255,7 +255,7 @@ class MirageDataset(torch.utils.data.Dataset):
             self._turbo = turbojpeg.TurboJPEG()
         return self._turbo
 
-    def _load_and_crop(self, clean_bytes, noise_bytes, crop=True, dims=None, max_tries=4):
+    def _load_and_crop(self, clean_bytes, noise_bytes, crop=True, max_tries=8):
         turbo_jpeg = self._get_turbo()
         w, h, _, _ = turbo_jpeg.decode_header(clean_bytes)
         
