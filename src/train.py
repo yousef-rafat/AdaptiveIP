@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import torch.nn.functional as F
 import torch.distributed as dist
 from dataclasses import dataclass
-from dataset_synth import NormalDataset
+from dataset_synth import MirageDataset
 from model import SpectralAttenuationNet
 from fourier import extract_apply_moire
 from safetensors.torch import save_file, load_file
@@ -235,8 +235,8 @@ def train(is_video = False):
         static_graph=False
     )
 
-    dataset = NormalDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
-    val_dataset = NormalDataset(val_path, size=1024, is_video=is_video, ram_cache_gigs=0.0, world_size=world_size, local_rank=local_rank, agument=False)
+    dataset = MirageDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
+    val_dataset = MirageDataset(val_path, size=1024, is_video=is_video, ram_cache_gigs=0.0, world_size=world_size, local_rank=local_rank, agument=False)
 
     # determinisim for val dataset
     generator = torch.Generator()

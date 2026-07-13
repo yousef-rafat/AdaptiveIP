@@ -9,7 +9,6 @@ import turbojpeg
 import numpy as np
 from numba import prange, njit
 import torch.distributed as dist
-from fourier import synthesize_physical_moire
 from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
 
@@ -358,33 +357,6 @@ class MirageDataset(torch.utils.data.Dataset):
             img, img2 = np.expand_dims(img, axis=0), np.expand_dims(img2, axis=0)
         return img, img2
 
-
-    def __getitem__(self, idx):
-        # NOTE: outdated code
-        img = self.handle_data(idx)
-
-        if img is None:
-            return None, None
-
-        no_moire_percentage = np.random.uniform(0.0, 1.0)
-
-        if no_moire_percentage > self.no_moire_percentage:
-            noise = torch.stack(
-                [
-                    synthesize_physical_moire(
-                        frame, blur_sigma=np.random.uniform(0.6, 1.0)
-                    )
-                    for frame in img
-                ]
-            )
-        else:
-            noise = torch.from_numpy(img.copy()).permute(0, 3, 1, 2)
-
-        img = torch.from_numpy(img).permute(0, 3, 1, 2)
-        return img, noise
-
-# dataset that contains real images with moire and non-moire
-class NormalDataset(MirageDataset):
     def __getitem__(self, idx):
 
         img, noise = self.handle_data(idx, crop=True)

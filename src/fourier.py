@@ -2,9 +2,7 @@ import torch
 import numpy as np
 import torch.nn.functional as F
 from farneback_flow import get_farneback
-from scipy.ndimage import gaussian_filter
 from anisotropic_interpolation import anisotropic_ewa_triton
-from colour_demosaicing import demosaicing_CFA_Bayer_Malvar2004, demosaicing_CFA_Bayer_bilinear
 
 
 def fft2(img):
@@ -133,68 +131,6 @@ class IRRSmoother:
         self.previous_image = current_image.clone()
 
         return smoothed_mask
-
-# apply camera subsampling of the moire by the sensor artificially causing how moire happens
-# when using a camera (the camera's pixel size (sampling of light) is below Nyquist frequency causing sine wave artifacts)
-# ending with recreating the demosaicing artifacts that appear after moire
-# the sensor pitch simulate the effects of a further camera
-def apply_camera_sampling(display, sensor_pitch=2, blur_sigma=0.0, method="malvar"):
-    H, W, _ = display.shape
-
-    blurred = gaussian_filter(display, sigma=(0, blur_sigma, 0))
-
-    sensor_h = H // sensor_pitch
-    sensor_w = (W // 3) // sensor_pitch
-    
-    # crop to the multiple of height and width (after H //)
-    H_crop = sensor_h * sensor_pitch
-    W_crop = sensor_w * sensor_pitch * 3
-    cropped = blurred[:H_crop, :W_crop, :]
-    
-    # Reshape into a 5D block grid for fast vectorized sampling
-    blocks = cropped.reshape(sensor_h, sensor_pitch, sensor_w, sensor_pitch * 3, 3)
-    
-    # get the bayer subpixels
-    raw_r = blocks[:, :, :, 0::3, 0].mean(axis=(1, 3))
-    raw_g1 = blocks[:, 0, :, 1::3, 1].mean(axis=-1)
-    raw_g2 = blocks[:, 1, :, 1::3, 1].mean(axis=-1)
-    raw_b = blocks[:, :, :, 2::3, 2].mean(axis=(1, 3))
-    
-    # packing into an R_G1_G2_B array
-    bayer = np.zeros((sensor_h * sensor_pitch, sensor_w * sensor_pitch), dtype=np.float32)
-    bayer[0::2, 0::2] = raw_r
-    bayer[0::2, 1::2] = raw_g1
-    bayer[1::2, 0::2] = raw_g2
-    bayer[1::2, 1::2] = raw_b
-    
-    if method == 'malvar':
-        rgb = demosaicing_CFA_Bayer_Malvar2004(bayer, pattern='RGGB')
-    else:
-        rgb = demosaicing_CFA_Bayer_bilinear(bayer, pattern='RGGB')
-        
-    return rgb
-
-
-def create_subpixel_space(image, subpixel_scale=3):
-    H, W, C = image.shape
-    return (
-        (image[:, :, :, None] * np.eye(subpixel_scale))\
-            .reshape(H, W * subpixel_scale, C)
-    )
-
-def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_sigma=0.8, noise_sigma=0.01):
-    img = create_subpixel_space(image, subpixel_scale)
-    img = apply_camera_sampling(img, sensor_pitch, blur_sigma)
-
-    # restore the light loss from the subpixel space (using original image brightness)
-    current_mean = img.mean()
-    if current_mean > 1e-6:
-        img = img * (image.mean() / current_mean)
-
-    # add noise for regularization and for simulating camera sensor noise
-    normal_noise = np.random.normal(0, noise_sigma, img.shape)
-    img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
-    return torch.from_numpy(img).permute(2, 0, 1)
 
 def extract_apply_moire(gt, moire, device, flow_scale=0.5):
     with torch.no_grad():

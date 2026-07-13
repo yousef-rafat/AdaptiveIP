@@ -1,7 +1,6 @@
 safetensors
 torch
 scipy
-colour-demosaicing
 PyTurboJPEG
 numba
 opencv-python
