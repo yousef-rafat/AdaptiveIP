@@ -211,7 +211,7 @@ def train(is_video = False):
         data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
         val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
-    model = SpectralAttenuationNet(in_ch=3, base_ch=128)
+    model = SpectralAttenuationNet(in_ch=3)
 
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)

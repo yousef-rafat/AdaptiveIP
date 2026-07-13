@@ -202,7 +202,6 @@ class MirageDataset(torch.utils.data.Dataset):
         self.agument = agument
         self.no_moire_percentage = no_moire_percentage
         self._turbo = None
-        self.saved_crop = [None, None]
 
         def _handle_dir_or_file(d):
             if os.path.isdir(d):
@@ -219,6 +218,7 @@ class MirageDataset(torch.utils.data.Dataset):
         iterator = iter(self.file_paths)
         self.file_paths = list(zip(iterator, iterator))
         self._cache_dir = "/dev/shm/mirage_cache"
+        self.saved_crops = []
 
         if ram_cache_gigs != 0.0:
             self._create_ram_cache(ram_cache_gigs)
@@ -272,7 +272,7 @@ class MirageDataset(torch.utils.data.Dataset):
             self._turbo = turbojpeg.TurboJPEG()
         return self._turbo
 
-    def _load_and_crop(self, clean_bytes, noise_bytes, crop=True, max_tries=8):
+    def _load_and_crop(self, clean_bytes, noise_bytes, idx, crop=True):
         turbo_jpeg = self._get_turbo()
         w, h, _, _ = turbo_jpeg.decode_header(clean_bytes)
         
@@ -284,12 +284,12 @@ class MirageDataset(torch.utils.data.Dataset):
         
         if w >= self.size and h >= self.size and crop:
             MCU = 16
-            # crop and check for moire and retry
-            # otherwise return found=False
+            max_tries = 8 if idx not in self.saved_crops else 0
+            
             for _ in range(max_tries):
                 x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
                 y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
-                
+
                 # crop and decode
                 c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
                 n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
@@ -298,18 +298,29 @@ class MirageDataset(torch.utils.data.Dataset):
                 if not _has_enough_moire(n_np, c_np):
                     continue
                 else:
-                    # save the correct noise and clean for backup
-                    if self.saved_crop[0] is None:
-                        self.saved_crop[0] = c_np
-                    if self.saved_crop[1] is None:
-                        self.saved_crop[1] = n_np
+                    # Save up to 3 known good coordinates
+                    if idx not in self.saved_crops:
+                        self.saved_crops[idx] = []
+                    if len(self.saved_crops[idx]) < 3:
+                        self.saved_crops[idx].append((x, y))
                     found = True
                     break            
+            
+            # (epoch-2+ logic) pick a random crop from our cached list of known good moire
+            if not found and idx in self.saved_crops and len(self.saved_crops[idx]) > 0:
+                x, y = self.saved_crops[idx][np.random.randint(0, len(self.saved_crops[idx]))]
+                c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+                n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+                found = True
+
         if not found:
-            # fallback in case there's no moire at all in the image (rare case)
-            if c_np is None:
-                c_np = self.saved_crop[0]
-                n_np = self.saved_crop[1]
+            # mark as evaluated to skip the 8 tries next time
+            if idx not in self.saved_crops:
+                self.saved_crops[idx] = []
+                random_idx = np.random.randint(0, len(self.file_paths))
+                x, y = x, y = self.saved_crops[random_idx][np.random.randint(0, len(self.saved_crops[idx]))]
+                c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+                n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
 
         return c_np, n_np
         
@@ -353,7 +364,7 @@ class MirageDataset(torch.utils.data.Dataset):
             if img is None:
                 return None, None
         else:
-            img, img2 = self._load_and_crop(b1, b2, crop=crop)
+            img, img2 = self._load_and_crop(b1, b2, idx, crop=crop)
             img, img2 = np.expand_dims(img, axis=0), np.expand_dims(img2, axis=0)
         return img, img2
 

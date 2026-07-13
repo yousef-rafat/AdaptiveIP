@@ -1,57 +1,50 @@
 import torch
 import torch.nn as nn
 
-class ConvBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, stride=1, dilation=1, padding=1, groups=4, dropout=0.1, separable=False):
+class DilatedResBlock(nn.Module):
+    def __init__(self, ch, dilation=1, groups=8, dropout=0.1):
         super().__init__()
+        g = max(1, next(d for d in range(min(groups, ch), 0, -1) if ch % d == 0))
         
-        # Determine GroupNorm division
-        g = max(1, next(d for d in range(min(groups, out_ch), 0, -1) if out_ch % d == 0))
+        self.conv1 = nn.Conv2d(ch, ch, 3, padding=dilation, dilation=dilation, bias=False)
+        self.norm1 = nn.GroupNorm(g, ch)
+        self.act1 = nn.GELU()
+        self.drop1 = nn.Dropout2d(dropout)
         
-        if separable and in_ch > 3:
-            # Depthwise Separable Convolution
-            self.block = nn.Sequential(
-                # depthwise
-                nn.Conv2d(
-                    in_ch, in_ch, 3, 
-                    stride=stride, padding=padding, dilation=dilation, 
-                    groups=in_ch, bias=False
-                ),
-                # pointwise
-                nn.Conv2d(in_ch, out_ch, 1, bias=False),
-                nn.GroupNorm(g, out_ch),
-                nn.GELU(),
-                nn.Dropout2d(dropout)
-            )
-        else:
-            # Standard Convolution
-            self.block = nn.Sequential(
-                nn.Conv2d(
-                    in_ch, out_ch, 3, 
-                    stride=stride, padding=padding, dilation=dilation, 
-                    bias=False
-                ),
-                nn.GroupNorm(g, out_ch),
-                nn.GELU(),
-                nn.Dropout2d(dropout)
-            )
-
+        self.conv2 = nn.Conv2d(ch, ch, 3, padding=1, dilation=1, bias=False)
+        self.norm2 = nn.GroupNorm(g, ch)
+        self.act2 = nn.GELU()
+        self.drop2 = nn.Dropout2d(dropout)
+        
     def forward(self, x):
-        return self.block(x)
-
+        res = x
+        x = self.conv1(x)
+        x = self.norm1(x)
+        x = self.act1(x)
+        x = self.drop1(x)
+        
+        x = self.conv2(x)
+        x = self.norm2(x)
+        x = self.drop2(x)
+        
+        return self.act2(x + res)
 
 class SpectralAttenuationNet(nn.Module):
-    def __init__(self, in_ch=3, base_ch=128, separable=True):
+    def __init__(self, in_ch=3, base_ch=80, num_layers=9):
         super().__init__()
         
-        self.conv1 = ConvBlock(in_ch, base_ch, dilation=1, padding=1, separable=False)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
+            nn.GroupNorm(8, base_ch),
+            nn.GELU()
+        )
         
-        self.conv2 = ConvBlock(base_ch, base_ch, dilation=2, padding=2, separable=separable)
-        self.conv3 = ConvBlock(base_ch, base_ch, dilation=4, padding=4, separable=separable)
-        self.conv4 = ConvBlock(base_ch, base_ch, dilation=8, padding=8, separable=separable)
-        self.conv5 = ConvBlock(base_ch, base_ch, dilation=16, padding=16, separable=separable)
-        self.conv6 = ConvBlock(base_ch, base_ch, dilation=1, padding=1, separable=separable)
-
+        dilations = [1, 2, 4, 8, 16, 1, 2, 4, 8]
+        layers = []
+        for i in range(num_layers):
+            layers.append(DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]))
+        self.body = nn.Sequential(*layers)
+        
         self.out_conv = nn.Conv2d(base_ch, 3, kernel_size=3, padding=1)
         self.log_vars = nn.Parameter(torch.zeros(3))
         
@@ -67,6 +60,8 @@ class SpectralAttenuationNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
+        # the network starts by predicting "no change"
+        nn.init.zeros_(self.out_conv.weight)
         nn.init.constant_(self.out_conv.bias[0], 0.0) # log-mag part
         nn.init.constant_(self.out_conv.bias[1], 0.0) # sin part
         nn.init.constant_(self.out_conv.bias[2], 1.0) # cos part
@@ -75,12 +70,7 @@ class SpectralAttenuationNet(nn.Module):
         return sum(param.numel() for param in self.parameters())
 
     def forward(self, x):
-        x = self.conv1(x)
-        x = self.conv2(x)
-        x = self.conv3(x)
-        x = self.conv4(x)
-        x = self.conv5(x)
-        x = self.conv6(x)
-        
+        x = self.stem(x)
+        x = self.body(x)
         H = self.out_conv(x)
         return H
