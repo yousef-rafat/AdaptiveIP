@@ -196,31 +196,39 @@ def synthesize_physical_moire(image, subpixel_scale = 3, sensor_pitch=2, blur_si
     img = np.clip(normal_noise + img, 0.0, 1.0) # between [0, 1]
     return torch.from_numpy(img).permute(2, 0, 1)
 
-def extract_apply_moire(gt, moire, device):
-    B, T, C, H, W = gt.shape
-    moire = moire.view(B * T, C, H, W)
-    gt = gt.view(B * T, C, H, W)
-    gt_gray = 0.299 * gt[:, 0] + 0.587 * gt[:, 1] + 0.114 * gt[:, 2]
-    moire_gray = 0.299 * moire[:, 0] + 0.587 * moire[:, 1] + 0.114 * moire[:, 2]
-    
-    fb = get_farneback(
-        device, pyr_scale=0.5, levels=3, winsize=15, iterations=3, poly_n=5, poly_sigma=1.2
-    )
-    flow = fb(gt_gray, moire_gray)
-    _, _, H, W = flow.shape
+def extract_apply_moire(gt, moire, device, flow_scale=0.5):
+    with torch.no_grad():
+        B, T, C, H, W = gt.shape
+        moire = moire.view(B * T, C, H, W)
+        gt = gt.view(B * T, C, H, W)
 
-    gy, gx = fb._get_mesh(H, W)
-    grid_x = ((gx + flow[:, 0]) / max(W - 1, 1)) * 2.0 - 1.0
-    grid_y = ((gy + flow[:, 1]) / max(H - 1, 1)) * 2.0 - 1.0
+        Hs, Ws = int(H * flow_scale), int(W * flow_scale)
+        gt_small = F.interpolate(gt, size=(Hs, Ws), mode='bilinear', align_corners=False)
+        moire_small = F.interpolate(moire, size=(Hs, Ws), mode='bilinear', align_corners=False)
 
-    grid = torch.stack([grid_x, grid_y], dim=-1)
-    moire_warped = F.grid_sample(
-        moire, grid, mode="bilinear", padding_mode='border', align_corners=True
-    )
+        gt_gray = 0.299 * gt_small[:, 0] + 0.587 * gt_small[:, 1] + 0.114 * gt_small[:, 2]
+        moire_gray = 0.299 * moire_small[:, 0] + 0.587 * moire_small[:, 1] + 0.114 * moire_small[:, 2]
 
-    noise = moire_warped - gt
-    noise = noise - noise.mean()
-    return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
+        fb = get_farneback(device, pyr_scale=0.5, levels=3, winsize=15, iterations=3, poly_n=5, poly_sigma=1.2)
+        flow_small = fb(gt_gray, moire_gray)
+        del gt_gray, moire_gray
+
+        # upsample flow to full res, rescale displacement magnitudes to match
+        flow = F.interpolate(flow_small, size=(H, W), mode='bilinear', align_corners=False)
+        flow[:, 0] *= (W / Ws)
+        flow[:, 1] *= (H / Hs)
+
+        gy, gx = fb._get_mesh(H, W)
+        grid_x = ((gx + flow[:, 0]) / max(W - 1, 1)) * 2.0 - 1.0
+        grid_y = ((gy + flow[:, 1]) / max(H - 1, 1)) * 2.0 - 1.0
+
+        grid = torch.stack([grid_x, grid_y], dim=-1)
+        moire_warped = F.grid_sample(moire, grid, mode="bilinear", padding_mode='border', align_corners=True)
+
+        noise = moire_warped - gt
+        noise = noise - noise.mean()
+
+        return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
 
 def reconstruct_cartesian_mask(model_output, image_shape):
     out = from_log_polar(model_output, image_shape)

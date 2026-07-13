@@ -39,7 +39,7 @@ def mirage_loss_function(
     r_mag = torch.exp(torch.clamp(log_mag, max=0.0))
     sparse_loss = ((1.0 - r_mag) * penalty_mask).mean()
 
-    log_vars = model.log_vars
+    log_vars = model.module.log_vars
     p1 = torch.exp(-log_vars[0])
     p2 = torch.exp(-log_vars[1])
     p3 = torch.exp(-log_vars[2])
@@ -135,7 +135,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
-            clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
+            clean_img_lp, B, T, clean_batch, img_updated, model, is_video=is_video
         )
 
 
@@ -287,7 +287,8 @@ def train(is_video = False):
             # NOTE: the datasets with synth (img, noise) pairs create images with different
             # details, high-level frequencies that confuses the model in training
             # solution is to create an image of img = gt + extracted_noise
-            noisy_img = extract_apply_moire(clean_img, noisy_img, device)
+            with torch.no_grad():
+                noisy_img = extract_apply_moire(clean_img, noisy_img, device)
 
             output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
             loss = output.loss
