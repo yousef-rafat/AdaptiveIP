@@ -93,8 +93,8 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
     # normalize using the log norm because of using log polar (min-max)
     mag_from_moire = torch.log(torch.abs(moire_fft_img) + 1e-8)
-    min_mag = mag_from_moire.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1)
-    max_mag = mag_from_moire.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1)
+    min_mag = mag_from_moire.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1).detach()
+    max_mag = mag_from_moire.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1).detach()
 
     moire_fft_mag = (mag_from_moire - min_mag) / (max_mag - min_mag + 1e-8)
     moire_lp = to_log_polar(moire_fft_mag)
@@ -127,11 +127,12 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
     loss = None
     if call_loss:
-        clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
+        with torch.no_grad():
+            clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
 
-        # reuse normalization to be on the same scale
-        clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
-        clean_img_lp = to_log_polar(clean_img_mag)
+            # reuse normalization to be on the same scale
+            clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
+            clean_img_lp = to_log_polar(clean_img_mag)
 
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
@@ -139,8 +140,8 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
         )
 
 
-    mean = attentuation_mask.mean().item()
-    std = attentuation_mask.abs().std().item()
+    mean = attentuation_mask.detach().mean().item()
+    std = attentuation_mask.detach().abs().std().item()
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
 
 

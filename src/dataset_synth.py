@@ -218,7 +218,12 @@ class MirageDataset(torch.utils.data.Dataset):
         iterator = iter(self.file_paths)
         self.file_paths = list(zip(iterator, iterator))
         self._cache_dir = "/dev/shm/mirage_cache"
-        self.saved_crops = []
+
+        self.saved_crops = {}
+
+        self._crop_coord_dir = "/dev/shm/mirage_crop_coords"
+        if self.local_rank == 0:
+            os.makedirs(self._crop_coord_dir, exist_ok=True)
 
         if ram_cache_gigs != 0.0:
             self._create_ram_cache(ram_cache_gigs)
@@ -228,6 +233,31 @@ class MirageDataset(torch.utils.data.Dataset):
 
     def __len__(self):
         return len(self.file_paths)
+    
+    def _crop_coord_path(self, idx):
+        return os.path.join(self._crop_coord_dir, f"{idx}.npy")
+
+    def _load_saved_coords(self, idx):
+        path = self._crop_coord_path(idx)
+        if os.path.exists(path):
+            try:
+                return np.load(path)
+            except (EOFError, ValueError):
+                return None  # partial write from a racing process, ignore
+        return None
+
+    def _save_coord(self, idx, x, y):
+        path = self._crop_coord_path(idx)
+        existing = self._load_saved_coords(idx)
+        coords = existing.tolist() if existing is not None else []
+        if len(coords) >= 3:
+            return
+        coords.append([x, y])
+        # atomic write: write to temp file then rename, avoids torn reads
+        # from other processes reading mid-write
+        tmp_path = path + f".tmp{os.getpid()}"
+        np.save(tmp_path, np.array(coords, dtype=np.int32))
+        os.replace(tmp_path + ".npy" if not tmp_path.endswith(".npy") else tmp_path, path)
 
     def _create_ram_cache(self, ram_cache_gigs):
         if self.local_rank != 0:
@@ -275,52 +305,41 @@ class MirageDataset(torch.utils.data.Dataset):
     def _load_and_crop(self, clean_bytes, noise_bytes, idx, crop=True):
         turbo_jpeg = self._get_turbo()
         w, h, _, _ = turbo_jpeg.decode_header(clean_bytes)
-        
+
         def trubo_decode(img_bytes):
-            return turbo_jpeg.decode(img_bytes, pixel_format=turbojpeg.TJPF_RGB, flags=TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE)
+            return turbo_jpeg.decode(img_bytes, pixel_format=turbojpeg.TJPF_RGB,
+                                    flags=TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE)
 
         c_np, n_np = None, None
         found = False
-        
+
         if w >= self.size and h >= self.size and crop:
             MCU = 16
-            max_tries = 8 if idx not in self.saved_crops else 0
-            
-            for _ in range(max_tries):
-                x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
-                y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
+            saved = self._load_saved_coords(idx)
 
-                # crop and decode
-                c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
-                n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
-                
-                # search for morie
-                if not _has_enough_moire(n_np, c_np):
-                    continue
-                else:
-                    # Save up to 3 known good coordinates
-                    if idx not in self.saved_crops:
-                        self.saved_crops[idx] = []
-                    if len(self.saved_crops[idx]) < 3:
-                        self.saved_crops[idx].append((x, y))
-                    found = True
-                    break            
-            
-            # (epoch-2+ logic) pick a random crop from our cached list of known good moire
-            if not found and idx in self.saved_crops and len(self.saved_crops[idx]) > 0:
-                x, y = self.saved_crops[idx][np.random.randint(0, len(self.saved_crops[idx]))]
+            if saved is not None and len(saved) > 0:
+                x, y = saved[np.random.randint(0, len(saved))]
+                x, y = int(x), int(y)
                 c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
                 n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
                 found = True
+            else:
+                for _ in range(8):
+                    x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
+                    y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
+                    c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+                    n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+                    if not _has_enough_moire(n_np, c_np):
+                        continue
+                    self._save_coord(idx, x, y)
+                    found = True
+                    break
 
         if not found:
-            # mark as evaluated to skip the 8 tries next time
-            if idx not in self.saved_crops:
-                self.saved_crops[idx] = []
-                random_idx = np.random.randint(0, len(self.file_paths))
-                x, y = x, y = self.saved_crops[random_idx][np.random.randint(0, len(self.saved_crops[idx]))]
-                c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
-                n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+            x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
+            y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
+            c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+            n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
 
         return c_np, n_np
         

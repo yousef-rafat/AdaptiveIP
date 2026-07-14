@@ -60,8 +60,6 @@ class SpectralAttenuationNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
-        # the network starts by predicting "no change"
-        nn.init.zeros_(self.out_conv.weight)
         nn.init.constant_(self.out_conv.bias[0], 0.0) # log-mag part
         nn.init.constant_(self.out_conv.bias[1], 0.0) # sin part
         nn.init.constant_(self.out_conv.bias[2], 1.0) # cos part
