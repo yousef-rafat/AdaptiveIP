@@ -174,7 +174,7 @@ def reconstruct_cartesian_mask(model_output, image_shape):
     cos = out[:, 2:3]
 
     # log-mag -> mag
-    r_mag = torch.exp(torch.clamp(log_mag, max=0.0))
+    r_mag = torch.exp(torch.clamp(log_mag, max=2.0))
 
     # get the phase
     r_phase = torch.atan2(sin, cos)

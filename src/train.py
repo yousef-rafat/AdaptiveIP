@@ -1,4 +1,6 @@
 import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 import torch
 import tarfile
 import urllib.request
@@ -21,25 +23,38 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 def mirage_loss_function(
-        restored_fft, clean_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T, clean_batch, img_updated, model, alpha_temporal = 0.01, is_video=False
-    ):
+        restored_fft, clean_fft, moire_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T,
+        clean_batch, img_updated, model, alpha_temporal = 0.01, is_video=False
+):
 
     pixel_loss = F.l1_loss(clean_batch, img_updated)
-    mag_loss = F.l1_loss(
-        torch.log(torch.abs(restored_fft) + 1e-8), torch.log(torch.abs(clean_fft) + 1e-8)
-    )
+
+    restored_mag = torch.log(torch.abs(restored_fft) + 1e-8)
+    clean_mag = torch.log(torch.abs(clean_fft) + 1e-8)
+    moire_mag = torch.log(torch.abs(moire_fft) + 1e-8)
+
+    # excess calculation
+    excess_mask = torch.sigmoid((moire_mag - clean_mag) * 10.0) 
+    restored_excess = F.relu(restored_mag - clean_mag)
+    loss_moire_leftover = (restored_excess * excess_mask).mean()
+    
+    # suppress calculation
+    restored_deficit = F.relu(clean_mag - restored_mag)
+    loss_signal_loss = (restored_deficit * (1.0 - excess_mask)).mean()
+    
+    mag_loss = loss_moire_leftover + loss_signal_loss
 
     with torch.no_grad():
         log_excess = (moire_lp - clean_img_lp).clamp(min=0.0)
         log_excess = log_excess / (log_excess.amax(dim=(-2, -1), keepdim=True) + 1e-8)
-        
+
         penalty_mask = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
     
     log_mag = raw_lp_mask[:, 0:1]
-    r_mag = torch.exp(torch.clamp(log_mag, max=0.0))
-    sparse_loss = ((1.0 - r_mag) * penalty_mask).mean()
+    r_mag = torch.exp(torch.clamp(log_mag, max=2.0))
+    sparse_loss = (torch.abs(1.0 - r_mag) * penalty_mask).mean()
 
-    log_vars = model.module.log_vars
+    log_vars = torch.clamp(model.module.log_vars, min=-10, max=10)
     p1 = torch.exp(-log_vars[0])
     p2 = torch.exp(-log_vars[1])
     p3 = torch.exp(-log_vars[2])
@@ -112,11 +127,6 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     complex_mask_sym = torch.conj(torch.flip(complex_mask, dims=[-2, -1]))
     attentuation_mask = 0.5 * (complex_mask + complex_mask_sym)
 
-    # pervent amplification
-    mag = torch.abs(attentuation_mask)
-    scale = torch.where(mag > 1.0, 1.0 / (mag + 1e-8), torch.ones_like(mag))
-    attentuation_mask = attentuation_mask * scale
-
     attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
     fft_img_updated = moire_fft_img * attentuation_mask
     fft_clean_img = fft2(clean_batch)
@@ -135,7 +145,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
             clean_img_lp = to_log_polar(clean_img_mag)
 
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, attent_mask_model_out, moire_lp, 
+            fft_img_updated, fft_clean_img, moire_fft_img, attent_mask_model_out, moire_lp, 
             clean_img_lp, B, T, clean_batch, img_updated, model, is_video=is_video
         )
 
@@ -184,19 +194,23 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
 
     plt.savefig("compare.png")
 
-def split_decay(model, weight_decay):
-    decay, no_decay = [], []
+def split_decay(model, weight_decay, lr=1e-3):
+    decay, no_decay, log_var = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         if p.ndim <= 1 or "bias" in name or "norm" in name or "out_conv" in name:
-            no_decay.append(p)
+            if "log_var" in name:
+                log_var.append(p)
+            else:
+                no_decay.append(p)
         else:
             decay.append(p)
         
     groups = [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0}
+        {"params": decay, "weight_decay": weight_decay, "lr": lr},
+        {"params": log_var, "weight_decay": weight_decay, "lr": lr * 0.1},
+        {"params": no_decay, "weight_decay": 0.0, "lr": lr}
     ]
     return groups
 
@@ -251,7 +265,7 @@ def train(is_video = False):
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
     num_epochs = 30
-    optimizer = SOAP(split_decay(model, weight_decay=1e-3), lr=5e-4)
+    optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=5e-4))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
