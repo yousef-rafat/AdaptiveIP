@@ -33,16 +33,8 @@ def mirage_loss_function(
     clean_mag = torch.log(torch.abs(clean_fft) + 1e-8)
     moire_mag = torch.log(torch.abs(moire_fft) + 1e-8)
 
-    # excess calculation
     excess_mask = torch.sigmoid((moire_mag - clean_mag) * 10.0) 
-    restored_excess = F.relu(restored_mag - clean_mag)
-    loss_moire_leftover = (restored_excess * excess_mask).mean()
-    
-    # suppress calculation
-    restored_deficit = F.relu(clean_mag - restored_mag)
-    loss_signal_loss = (restored_deficit * (1.0 - excess_mask)).mean()
-    
-    mag_loss = loss_moire_leftover + loss_signal_loss
+    mag_loss = (torch.abs(restored_mag - clean_mag) * excess_mask).sum() / (excess_mask.sum() + 1e-8)
 
     with torch.no_grad():
         log_excess = (moire_lp - clean_img_lp).clamp(min=0.0)
@@ -124,7 +116,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     complex_mask = returned_mask * (1 - dc_protect) + dc_protect
 
     # inject hermiterian symmetry for ifft
-    complex_mask_sym = torch.conj(torch.flip(complex_mask, dims=[-2, -1]))
+    complex_mask_sym = torch.conj(torch.roll(torch.flip(complex_mask, dims=[-2, -1]), shifts=(1, 1), dims=[-2, -1]))
     attentuation_mask = 0.5 * (complex_mask + complex_mask_sym)
 
     attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
@@ -195,21 +187,17 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
     plt.savefig("compare.png")
 
 def split_decay(model, weight_decay, lr=1e-3):
-    decay, no_decay, log_var = [], [], []
+    decay, no_decay = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim <= 1 or "bias" in name or "norm" in name or "out_conv" in name:
-            if "log_var" in name:
-                log_var.append(p)
-            else:
-                no_decay.append(p)
+        if p.ndim <= 1 or "bias" in name or "norm" in name or "out_conv" in name or "log_var" in name:
+            no_decay.append(p)
         else:
             decay.append(p)
         
     groups = [
         {"params": decay, "weight_decay": weight_decay, "lr": lr},
-        {"params": log_var, "weight_decay": weight_decay, "lr": lr * 0.1},
         {"params": no_decay, "weight_decay": 0.0, "lr": lr}
     ]
     return groups
