@@ -1,4 +1,3 @@
-import torch
 import torch.nn as nn
 
 class DilatedResBlock(nn.Module):
@@ -46,7 +45,6 @@ class SpectralAttenuationNet(nn.Module):
         self.body = nn.Sequential(*layers)
         
         self.out_conv = nn.Conv2d(base_ch, 3, kernel_size=3, padding=1)
-        self.log_vars = nn.Parameter(torch.zeros(3))
         
         self._init_weights()
     
@@ -60,6 +58,7 @@ class SpectralAttenuationNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
+        nn.init.zeros_(self.out_conv.weight)
         nn.init.constant_(self.out_conv.bias[0], 0.0) # log-mag part
         nn.init.constant_(self.out_conv.bias[1], 0.0) # sin part
         nn.init.constant_(self.out_conv.bias[2], 1.0) # cos part

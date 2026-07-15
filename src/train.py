@@ -24,7 +24,7 @@ class MirageReturn:
 
 def mirage_loss_function(
         restored_fft, clean_fft, moire_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T,
-        clean_batch, img_updated, model, alpha_temporal = 0.01, is_video=False
+        clean_batch, img_updated, alpha_temporal = 0.01, is_video=False
 ):
 
     pixel_loss = F.l1_loss(clean_batch, img_updated)
@@ -43,18 +43,30 @@ def mirage_loss_function(
         penalty_mask = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
     
     log_mag = raw_lp_mask[:, 0:1]
+    sin = raw_lp_mask[:, 1:2]
+    cos = raw_lp_mask[:, 2:3]
+    
     r_mag = torch.exp(torch.clamp(log_mag, max=2.0))
-    sparse_loss = (torch.abs(1.0 - r_mag) * penalty_mask).mean()
+    
+    # calculate distance from the ideal identity mask (1 + 0j)
+    norm = torch.sqrt(sin**2 + cos**2 + 1e-8)
+    cos_n = cos / norm
+    sin_n = sin / norm
 
-    log_vars = torch.clamp(model.module.log_vars, min=-10, max=10)
-    p1 = torch.exp(-log_vars[0])
-    p2 = torch.exp(-log_vars[1])
-    p3 = torch.exp(-log_vars[2])
+    real_deviation = (r_mag * cos_n) - 1.0
+    imag_deviation = r_mag * sin_n
+
+    complex_deviation = torch.sqrt(real_deviation**2 + imag_deviation**2 + 1e-8)
+    sparse_loss = (complex_deviation * penalty_mask).mean()
+
+    pixel_weight = 1.0
+    mag_weight = 0.15
+    sparse_weight = 0.25
 
     loss = (
-        p1 * 0.5 * pixel_loss + log_vars[0] + 
-        p2 * 0.5 * mag_loss + log_vars[1] + 
-        p3 * 0.5 * sparse_loss + log_vars[2]
+        pixel_weight * pixel_loss +
+        mag_weight * mag_loss +
+        sparse_weight * sparse_loss
     )
 
     loss_temp = 0.0
@@ -138,7 +150,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
 
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, moire_fft_img, attent_mask_model_out, moire_lp, 
-            clean_img_lp, B, T, clean_batch, img_updated, model, is_video=is_video
+            clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
         )
 
 
