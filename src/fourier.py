@@ -54,33 +54,6 @@ def get_log_polar_grid(H, W, f_min, f_max, n_r, n_theta, device):
         grid = _local_fourier_cache["polar_grid"]
     return grid
 
-def get_inverse_log_polar_grid(H, W, f_min, f_max, device):
-    if "inverse_grid" not in _local_fourier_cache:
-        min_dim = min(H, W)
-
-        Y, X = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing = 'ij')
-
-        # center the grid because the zero-frequency dc components are in the middle
-        # because of the fft shift we did
-        Y_center = Y - (H / 2.0)
-        X_center = X - (W / 2.0)
-
-        r = torch.sqrt(Y_center ** 2 + X_center ** 2)
-        # [-pi, pi] to [0, 2*pi] to match the rest of the codebase
-        theta = torch.atan2(Y_center, X_center) % (2 * torch.pi)
-
-        log_r = torch.log(torch.clamp(r / min_dim, min=f_min))
-        r_norm = 2.0 * (log_r - np.log(f_min)) / (np.log(f_max) - np.log(f_min)) - 1.0
-        r_norm = torch.clamp(r_norm, min=-1.0, max=1.0)
-
-        theta_norm = (theta / torch.pi) - 1.0
-
-        grid = torch.stack([theta_norm, r_norm], dim = -1)
-        _local_fourier_cache["inverse_grid"] = grid
-    else:
-        grid = _local_fourier_cache["inverse_grid"]
-    return grid
-
 def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707, sigma=0.4, max_radius=20):
     B, _, H, W = fft_mag.shape
     device = fft_mag.device
@@ -90,17 +63,6 @@ def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707, sigma
     # use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
     grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
     return anisotropic_ewa_triton(fft_mag, grid.to(fft_mag.dtype), sigma=sigma, max_radius=max_radius)
-
-
-def from_log_polar(log_mask, image_shape, f_min = 1/3840, f_max=0.707, sigma=0.4, max_radius=4):
-    device = log_mask.device
-    B = log_mask.shape[0]
-    H, W = image_shape
-
-    grid = get_inverse_log_polar_grid(H, W, f_min, f_max, device)
-
-    grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
-    return anisotropic_ewa_triton(log_mask, grid.to(log_mask.dtype), sigma=sigma, max_radius=max_radius)
 
 class IRRSmoother:
     def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
