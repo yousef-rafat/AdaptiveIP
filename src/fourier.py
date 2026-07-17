@@ -184,3 +184,55 @@ def reconstruct_cartesian_mask(model_output, image_shape):
         r_mag * torch.sin(r_phase)
     )
     return complex_mask
+
+# model predicts a notch filter to remove the moire
+def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 64.0)):
+    """
+    params: model output
+    returns a (B, 1, H, W) filter to be multiplied aganist a complex FFT
+    """
+    device = params.device
+    H, W = image_shape
+
+    v, u = torch.meshgrid(
+        torch.arange(H, device=device, dtype=torch.float32),
+        torch.arange(W, device=device, dtype=torch.float32)
+    )
+    u, v = u.view(1, 1, H, W), v.view(1, 1, H, W)
+
+    confidence, log_r, theta, log_sr, log_st, depth = params.float().unbind(-1)
+
+    r = log_r.exp().clamp(min_radius)
+    cos_t, sin_t = torch.cos(theta), torch.sin(theta)
+    u0, v0 = r * cos_t, r * sin_t
+    sr = log_sr.exp().clamp(*sigma_range)
+    st = log_st.exp().clamp(*sigma_range)
+
+    d = torch.sigmoid(depth)
+    d = d * confidence.squeeze(-1)
+    
+    # math for the positive pair
+    du_p = u - u0
+    dv_p = v - v0
+
+    a_p = du_p * cos_t + dv_p * sin_t
+    b_p = -du_p * sin_t + dv_p * cos_t
+    rho2_p = (a_p / sr)**2 + (b_p / st)**2
+
+    # math for the negative pair (for hermetrian fft matrix)
+    du_m = u + u0
+    dv_m = v + v0
+
+    # For the - pair, the radial direction is inverted (-cos_t, -sin_t)
+    a_m = du_m * (-cos_t) + dv_m * (-sin_t)
+    b_m = -du_m * (-sin_t) + dv_m * (-cos_t)
+    rho2_m = (a_m / sr)**2 + (b_m / st)**2
+    g_pair = torch.exp(-0.5 * rho2_p) + torch.exp(-0.5 * rho2_m)
+
+    # apply depth
+    mask_components = 1.0 - d * g_pair
+    
+    # multiply all the masks together
+    mask = torch.prod(mask_components, dim=1) # (B, H, W)
+    
+    return mask.unsqueeze(1) # (B, 1, H, W)
