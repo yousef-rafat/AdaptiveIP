@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 
 class DilatedResBlock(nn.Module):
@@ -44,7 +45,7 @@ class SpectralAttenuationNet(nn.Module):
             layers.append(DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]))
         self.body = nn.Sequential(*layers)
         
-        self.out_conv = nn.Conv2d(base_ch, 3, kernel_size=3, padding=1)
+        self.out_conv = nn.Conv2d(base_ch, 6, kernel_size=3, padding=1)
         
         self._init_weights()
     
@@ -59,9 +60,8 @@ class SpectralAttenuationNet(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
         nn.init.zeros_(self.out_conv.weight)
-        nn.init.constant_(self.out_conv.bias[0], 0.0) # log-mag part
-        nn.init.constant_(self.out_conv.bias[1], 0.0) # sin part
-        nn.init.constant_(self.out_conv.bias[2], 1.0) # cos part
+        nn.init.constant_(self.out_conv.bias[0], -4.0)
+        nn.init.constant_(self.out_conv.bias[5], -4.0)
     
     def count_parameters(self):
         return sum(param.numel() for param in self.parameters())
@@ -69,5 +69,8 @@ class SpectralAttenuationNet(nn.Module):
     def forward(self, x):
         x = self.stem(x)
         x = self.body(x)
-        H = self.out_conv(x)
-        return H
+        out = self.out_conv(x)
+        heatmap = torch.sigmoid(out[:, 0:1])
+        offsets = out[:, 1:3]
+        params = out[:, 3:6]
+        return heatmap, offsets, params

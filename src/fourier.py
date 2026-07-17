@@ -166,27 +166,8 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
 
         return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
 
-def reconstruct_cartesian_mask(model_output, image_shape):
-    out = from_log_polar(model_output, image_shape)
-
-    log_mag = out[:, 0:1]
-    sin = out[:, 1:2]
-    cos = out[:, 2:3]
-
-    # log-mag -> mag
-    r_mag = torch.exp(torch.clamp(log_mag, max=2.0))
-
-    # get the phase
-    r_phase = torch.atan2(sin, cos)
-
-    complex_mask = torch.complex(
-        r_mag * torch.cos(r_phase), 
-        r_mag * torch.sin(r_phase)
-    )
-    return complex_mask
-
 # model predicts a notch filter to remove the moire
-def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 64.0)):
+def render_notch_filter(params, image_shape, confidence, min_radius=2.0, sigma_range=(0.6, 64.0)):
     """
     params: model output
     returns a (B, 1, H, W) filter to be multiplied aganist a complex FFT
@@ -200,7 +181,7 @@ def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 6
     )
     u, v = u.view(1, 1, H, W), v.view(1, 1, H, W)
 
-    confidence, log_r, theta, log_sr, log_st, depth = params.float().unbind(-1)
+    log_r, theta, log_sr, log_st, depth = params.float().unbind(-1)
 
     r = log_r.exp().clamp(min_radius)
     cos_t, sin_t = torch.cos(theta), torch.sin(theta)

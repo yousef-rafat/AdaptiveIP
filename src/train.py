@@ -3,6 +3,7 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import torch
 import tarfile
+import numpy as np
 import urllib.request
 from soap import SOAP
 import matplotlib.pyplot as plt
@@ -13,7 +14,7 @@ from dataset_synth import MirageDataset
 from model import SpectralAttenuationNet
 from fourier import extract_apply_moire
 from safetensors.torch import save_file, load_file
-from fourier import fft2, ifft2, to_log_polar, reconstruct_cartesian_mask
+from fourier import fft2, ifft2, to_log_polar, render_notch_filter
 
 @dataclass
 class MirageReturn:
@@ -23,10 +24,11 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 def mirage_loss_function(
-        restored_fft, clean_fft, moire_fft, raw_lp_mask, moire_lp, clean_img_lp, B, T,
-        clean_batch, img_updated, alpha_temporal = 0.01, is_video=False
+        restored_fft, clean_fft, moire_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
+        clean_batch, img_updated, alpha_temporal=0.01, is_video=False
 ):
 
+    heatmap, params = raw_model_out
     pixel_loss = F.l1_loss(clean_batch, img_updated)
 
     restored_mag = torch.log(torch.abs(restored_fft) + 1e-8)
@@ -41,41 +43,26 @@ def mirage_loss_function(
         log_excess = log_excess / (log_excess.amax(dim=(-2, -1), keepdim=True) + 1e-8)
 
         penalty_mask = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
-    
-    log_mag = raw_lp_mask[:, 0:1]
-    sin = raw_lp_mask[:, 1:2]
-    cos = raw_lp_mask[:, 2:3]
-    
-    r_mag = torch.exp(torch.clamp(log_mag, max=2.0))
-    
-    # calculate distance from the ideal identity mask (1 + 0j)
-    norm = torch.sqrt(sin**2 + cos**2 + 1e-8)
-    cos_n = cos / norm
-    sin_n = sin / norm
 
-    real_deviation = (r_mag * cos_n) - 1.0
-    imag_deviation = r_mag * sin_n
+    sparse_loss = (heatmap * penalty_mask).mean()
 
-    complex_deviation = torch.sqrt(real_deviation**2 + imag_deviation**2 + 1e-8)
-    sparse_loss = (complex_deviation * penalty_mask).mean()
-
-    pixel_weight = 1.0
-    mag_weight = 0.15
-    sparse_weight = 0.25
-
-    loss = (
-        pixel_weight * pixel_loss +
-        mag_weight * mag_loss +
-        sparse_weight * sparse_loss
-    )
+    # dynamic inverse scaling and normalization of the losses
+    # so the worse case is a 3.0 loss
+    with torch.no_grad():
+        stacked_losses = torch.stack([pixel_loss, mag_loss, sparse_loss])
+        weights = stacked_losses.mean() / stacked_losses.detach().clamp(min=1e-4)
+        weights = weights / weights.mean()
+    loss = (stacked_losses * weights).sum()
 
     loss_temp = 0.0
     if is_video:
-        dim = moire_lp.size(-1)
-        H_mask = raw_lp_mask.view(B, T, 3, dim, dim)
-        current_mask = H_mask[:, 1:] # frames: [1, 2]
-        prev_mask = H_mask[:, :-1] # frames: [0, 1]
-        loss_temp = F.l1_loss(current_mask, prev_mask) * alpha_temporal
+        # Now we enforce temporal consistency on the heatmap and parameters
+        H_map = heatmap.view(B, T, 1, heatmap.size(-2), heatmap.size(-1))
+        P_map = params.view(B, T, 3, params.size(-2), params.size(-1))
+        
+        # Penalize the heatmap and params from changing frame-to-frame
+        loss_temp = (F.l1_loss(H_map[:, 1:], H_map[:, :-1]) + 
+                     F.l1_loss(P_map[:, 1:], P_map[:, :-1])) * alpha_temporal
 
     return loss + loss_temp
 
@@ -97,6 +84,11 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     """
     Fourier -> normalization -> log polar -> model -> cartesian -> protect low freq -> loss_fn
     """
+    n_r = 128
+    n_theta = 128
+    K = 16
+    ksize = 31
+    f_min, f_max = 1/3840, 0.707
     if moire_batch.ndim == 4:
         moire_batch = moire_batch.unsqueeze(0)
     if clean_batch.ndim == 4:
@@ -109,27 +101,70 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     clean_batch = clean_batch.view(BT, C, H, W).to(device)
 
     moire_fft_img = fft2(moire_batch)
+    mag_from_moire = torch.log(torch.abs(moire_fft_img) + 1e-8)
+
+    # spectral residual enhancement
+    # image_spikes = Log(FFT) - Blur(Log(FFT))
+    def spectral_residual(ksize, input):
+        pad = ksize // 2    
+        mag = F.pad(input, (pad, pad, pad, pad), mode="circular")
+        mag_blurred = F.avg_pool2d(mag, kernel_size=ksize, stride=1, padding=0)
+        return (input - mag_blurred)
+
+    spectral_residual_mag = spectral_residual(ksize, mag_from_moire)
 
     # normalize using the log norm because of using log polar (min-max)
-    mag_from_moire = torch.log(torch.abs(moire_fft_img) + 1e-8)
-    min_mag = mag_from_moire.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1).detach()
-    max_mag = mag_from_moire.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1).detach()
+    min_mag = spectral_residual_mag.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1).detach()
+    max_mag = spectral_residual_mag.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1).detach()
 
-    moire_fft_mag = (mag_from_moire - min_mag) / (max_mag - min_mag + 1e-8)
-    moire_lp = to_log_polar(moire_fft_mag)
+    moire_fft_mag = (spectral_residual_mag - min_mag) / (max_mag - min_mag + 1e-8)
+    moire_lp = to_log_polar(moire_fft_mag, n_r=n_r, n_theta=n_theta)
 
-    attent_mask_model_out = model(moire_lp)
-    returned_mask = reconstruct_cartesian_mask(attent_mask_model_out, image_shape=(H, W))
+    heatmap, offsets, params = model(moire_lp)
+    
+    log_r_vals = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
+    theta_vals = torch.linspace(0, 2 * torch.pi * (1 - (1/n_theta)), n_theta, device=device)
+    grid_log_r, grid_theta = torch.meshgrid(log_r_vals, theta_vals, indexing='ij')
+    grid_log_r = grid_log_r.view(1, 1, n_r, n_theta)
+    grid_theta = grid_theta.view(1, 1, n_r, n_theta)
+
+    # Extract Top-K peaks and render the sharp 1024x1024 mask
+    # (Using the extract_and_render logic we discussed)
+    flat_heatmap = heatmap.view(BT, 1, -1)
+    topk_vals, topk_indices = torch.topk(flat_heatmap, K, dim=2)
+    
+    flat_log_r = grid_log_r.view(1, 1, -1)
+    flat_theta = grid_theta.view(1, 1, -1)
+    base_log_r = torch.gather(flat_log_r, 2, topk_indices)
+    base_theta = torch.gather(flat_theta, 2, topk_indices)
+
+    flat_offsets = offsets.view(BT, 2, -1)
+    flat_params = params.view(BT, 3, -1)
+    idx_expanded_off = topk_indices.expand(-1, 2, -1)
+    idx_expanded_par = topk_indices.expand(-1, 3, -1)
+    
+    gathered_offsets = torch.gather(flat_offsets, 2, idx_expanded_off)
+    gathered_params = torch.gather(flat_params, 2, idx_expanded_par)
+
+    final_log_r = base_log_r.squeeze(1) + gathered_offsets[:, 0, :]
+    final_theta = base_theta.squeeze(1) + gathered_offsets[:, 1, :]
+    
+    notch_params = torch.stack([
+        final_log_r, 
+        final_theta, 
+        gathered_params[:, 0, :], # log_sr
+        gathered_params[:, 1, :], # log_st
+        gathered_params[:, 2, :]  # depth_logit
+    ], dim=-1) 
+    
+    confidence = topk_vals.squeeze(1).unsqueeze(-1)
+    returned_mask = render_notch_filter(notch_params, H, W, confidence=confidence)
 
     # protect the dc mask
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
 
-    complex_mask = returned_mask * (1 - dc_protect) + dc_protect
-
-    # inject hermiterian symmetry for ifft
-    complex_mask_sym = torch.conj(torch.roll(torch.flip(complex_mask, dims=[-2, -1]), shifts=(1, 1), dims=[-2, -1]))
-    attentuation_mask = 0.5 * (complex_mask + complex_mask_sym)
+    attentuation_mask = returned_mask * (1 - dc_protect) + dc_protect
 
     attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
     fft_img_updated = moire_fft_img * attentuation_mask
@@ -142,14 +177,14 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     loss = None
     if call_loss:
         with torch.no_grad():
-            clean_img_mag = torch.log(torch.abs(fft_clean_img) + 1e-8)
+            clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8))
 
             # reuse normalization to be on the same scale
             clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
             clean_img_lp = to_log_polar(clean_img_mag)
 
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, moire_fft_img, attent_mask_model_out, moire_lp, 
+            fft_img_updated, fft_clean_img, moire_fft_img, (heatmap, params), moire_lp, 
             clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
         )
 
