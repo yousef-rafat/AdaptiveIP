@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 import torch.nn.functional as F
 import torch.distributed as dist
 from dataclasses import dataclass
+import torch.utils.checkpoint as cp
 from dataset_synth import MirageDataset
 from model import SpectralAttenuationNet
 from fourier import extract_apply_moire
@@ -81,9 +82,6 @@ def get_dc_mask(H, W, device):
     return pixel_space_r
 
 def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_video=False):
-    """
-    Fourier -> normalization -> log polar -> model -> cartesian -> protect low freq -> loss_fn
-    """
     n_r = 128
     n_theta = 128
     K = 16
@@ -101,40 +99,49 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     clean_batch = clean_batch.view(BT, C, H, W).to(device)
 
     moire_fft_img = fft2(moire_batch)
+    del moire_batch
+    
     mag_from_moire = torch.log(torch.abs(moire_fft_img) + 1e-8)
 
-    # spectral residual enhancement
-    # image_spikes = Log(FFT) - Blur(Log(FFT))
     def spectral_residual(ksize, input):
         pad = ksize // 2    
         mag = F.pad(input, (pad, pad, pad, pad), mode="circular")
         mag_blurred = F.avg_pool2d(mag, kernel_size=ksize, stride=1, padding=0)
-        return (input - mag_blurred)
+        del mag
+        return input - mag_blurred
 
     spectral_residual_mag = spectral_residual(ksize, mag_from_moire)
+    del mag_from_moire
 
-    # normalize using the log norm because of using log polar (min-max)
     min_mag = spectral_residual_mag.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1).detach()
     max_mag = spectral_residual_mag.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1).detach()
 
     moire_fft_mag = (spectral_residual_mag - min_mag) / (max_mag - min_mag + 1e-8)
-    moire_lp = to_log_polar(moire_fft_mag, n_r=n_r, n_theta=n_theta)
+    del spectral_residual_mag
 
-    heatmap, offsets, params = model(moire_lp)
+    dummy = torch.zeros(1, device=device, requires_grad=True)
+
+    def to_log_polar_and_model(moire_fft_mag, dummy):
+        moire_lp = to_log_polar(moire_fft_mag, n_r=n_r, n_theta=n_theta)
+        heat, off, par = model(moire_lp)
+        return heat, off, par, moire_lp
     
+    heatmap, offsets, params, moire_lp = cp.checkpoint(
+        to_log_polar_and_model, moire_fft_mag, dummy, use_reentrant=False
+    )
+    del moire_fft_mag
+
     log_r_vals = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
     theta_vals = torch.linspace(0, 2 * torch.pi * (1 - (1/n_theta)), n_theta, device=device)
     grid_log_r, grid_theta = torch.meshgrid(log_r_vals, theta_vals, indexing='ij')
-    grid_log_r = grid_log_r.view(1, 1, n_r, n_theta)
-    grid_theta = grid_theta.view(1, 1, n_r, n_theta)
+    grid_log_r = grid_log_r.reshape(1, 1, n_r, n_theta)
+    grid_theta = grid_theta.reshape(1, 1, n_r, n_theta)
 
-    # Extract Top-K peaks and render the sharp 1024x1024 mask
-    # (Using the extract_and_render logic we discussed)
     flat_heatmap = heatmap.view(BT, 1, -1)
     topk_vals, topk_indices = torch.topk(flat_heatmap, K, dim=2)
-    
-    flat_log_r = grid_log_r.view(1, 1, -1)
-    flat_theta = grid_theta.view(1, 1, -1)
+
+    flat_log_r = grid_log_r.reshape(1, 1, -1).expand(BT, 1, -1)
+    flat_theta = grid_theta.reshape(1, 1, -1).expand(BT, 1, -1)
     base_log_r = torch.gather(flat_log_r, 2, topk_indices)
     base_theta = torch.gather(flat_theta, 2, topk_indices)
 
@@ -152,25 +159,39 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     notch_params = torch.stack([
         final_log_r, 
         final_theta, 
-        gathered_params[:, 0, :], # log_sr
-        gathered_params[:, 1, :], # log_st
-        gathered_params[:, 2, :]  # depth_logit
+        gathered_params[:, 0, :], 
+        gathered_params[:, 1, :], 
+        gathered_params[:, 2, :]  
     ], dim=-1) 
     
     confidence = topk_vals.squeeze(1).unsqueeze(-1)
-    returned_mask = render_notch_filter(notch_params, H, W, confidence=confidence)
+    
+    # Chunk the mask rendering to save peak memory
+    returned_mask = render_notch_filter(notch_params, (H, W), confidence=confidence, chunk_size=4)
 
-    # protect the dc mask
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
 
     attentuation_mask = returned_mask * (1 - dc_protect) + dc_protect
-
+    del returned_mask
     attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
-    fft_img_updated = moire_fft_img * attentuation_mask
-    fft_clean_img = fft2(clean_batch)
-    img_updated = ifft2(fft_img_updated)
 
+    mean = attentuation_mask.detach().mean().item()
+    std = attentuation_mask.detach().abs().std().item()
+
+    # Chunk the multiplication to save peak memory
+    fft_img_updated_chunks = []
+    chunk = 4
+    for i in range(0, BT, chunk):
+        mask_chunk = attentuation_mask[i:i+chunk]
+        fft_chunk = moire_fft_img[i:i+chunk]
+        fft_img_updated_chunks.append(fft_chunk * mask_chunk)
+    fft_img_updated = torch.cat(fft_img_updated_chunks, dim=0)
+    del fft_img_updated_chunks, attentuation_mask
+
+    fft_clean_img = fft2(clean_batch)
+
+    img_updated = ifft2(fft_img_updated)
     if torch.is_complex(img_updated):
         img_updated = img_updated.real
 
@@ -178,8 +199,6 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     if call_loss:
         with torch.no_grad():
             clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8))
-
-            # reuse normalization to be on the same scale
             clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
             clean_img_lp = to_log_polar(clean_img_mag)
 
@@ -188,11 +207,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
             clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
         )
 
-
-    mean = attentuation_mask.detach().mean().item()
-    std = attentuation_mask.detach().abs().std().item()
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
-
 
 def download_imagenet(dest_dir="./data"):
     dest_dir = os.path.abspath(dest_dir)

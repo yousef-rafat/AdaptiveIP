@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 import torch.nn.functional as F
+import torch.utils.checkpoint as cp
 from farneback_flow import get_farneback
 from anisotropic_interpolation import anisotropic_ewa_triton
 
@@ -129,53 +130,56 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
         return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
 
 # model predicts a notch filter to remove the moire
-def render_notch_filter(params, image_shape, confidence, min_radius=2.0, sigma_range=(0.6, 64.0)):
-    """
-    params: model output
-    returns a (B, 1, H, W) filter to be multiplied aganist a complex FFT
-    """
+def render_notch_filter(params, image_shape, confidence,
+                        min_radius=2.0, sigma_range=(0.6, 64.0)):
     device = params.device
     H, W = image_shape
+    min_dim = min(H, W)
+    B, K, _ = params.shape
 
     v, u = torch.meshgrid(
-        torch.arange(H, device=device, dtype=torch.float32),
-        torch.arange(W, device=device, dtype=torch.float32)
+        torch.arange(H, device=device, dtype=torch.float32) - H / 2.0,
+        torch.arange(W, device=device, dtype=torch.float32) - W / 2.0,
+        indexing="ij",
     )
-    u, v = u.view(1, 1, H, W), v.view(1, 1, H, W)
+    # (1, 1, H, W) — 4D from the start, fixes the (B,B,H,W) bug
+    uu = u.view(1, 1, H, W)
+    vv = v.view(1, 1, H, W)
 
-    log_r, theta, log_sr, log_st, depth = params.float().unbind(-1)
+    def step(mask, params_k, conf_k):
+        log_r, theta, log_sr, log_st, depth = params_k.float().unbind(-1)
+        log_r  = log_r.view(B, 1, 1, 1)
+        theta  = theta.view(B, 1, 1, 1)
+        log_sr = log_sr.view(B, 1, 1, 1)
+        log_st = log_st.view(B, 1, 1, 1)
+        depth  = depth.view(B, 1, 1, 1)
+        conf_k = conf_k.view(B, 1, 1, 1)
 
-    r = log_r.exp().clamp(min_radius)
-    cos_t, sin_t = torch.cos(theta), torch.sin(theta)
-    u0, v0 = r * cos_t, r * sin_t
-    sr = log_sr.exp().clamp(*sigma_range)
-    st = log_st.exp().clamp(*sigma_range)
+        r     = (log_r.exp() * min_dim).clamp(min=min_radius)
+        cos_t = torch.cos(theta)
+        sin_t = torch.sin(theta)
+        sr    = log_sr.exp().clamp(*sigma_range)
+        st    = log_st.exp().clamp(*sigma_range)
+        d     = torch.sigmoid(depth) * conf_k
 
-    d = torch.sigmoid(depth)
-    d = d * confidence.squeeze(-1)
-    
-    # math for the positive pair
-    du_p = u - u0
-    dv_p = v - v0
+        # Only two rotated coordinate maps needed
+        p  =  uu * cos_t + vv * sin_t     # (B, 1, H, W)
+        q  = -uu * sin_t + vv * cos_t     # (B, 1, H, W)
 
-    a_p = du_p * cos_t + dv_p * sin_t
-    b_p = -du_p * sin_t + dv_p * cos_t
-    rho2_p = (a_p / sr)**2 + (b_p / st)**2
+        pmr  = (p - r) / sr
+        ppr  = (p + r) / sr
+        qst  = q / st
+        qst2 = qst * qst                  # shared between both pairs
+        rho2_p = pmr * pmr + qst2
+        rho2_m = ppr * ppr + qst2
 
-    # math for the negative pair (for hermetrian fft matrix)
-    du_m = u + u0
-    dv_m = v + v0
+        g_pair = torch.exp(-0.5 * rho2_p) + torch.exp(-0.5 * rho2_m)
+        return mask * (1.0 - d * g_pair)   # all (B,1,H,W) — correct broadcast
 
-    # For the - pair, the radial direction is inverted (-cos_t, -sin_t)
-    a_m = du_m * (-cos_t) + dv_m * (-sin_t)
-    b_m = -du_m * (-sin_t) + dv_m * (-cos_t)
-    rho2_m = (a_m / sr)**2 + (b_m / st)**2
-    g_pair = torch.exp(-0.5 * rho2_p) + torch.exp(-0.5 * rho2_m)
-
-    # apply depth
-    mask_components = 1.0 - d * g_pair
-    
-    # multiply all the masks together
-    mask = torch.prod(mask_components, dim=1) # (B, H, W)
-    
-    return mask.unsqueeze(1) # (B, 1, H, W)
+    mask = torch.ones(B, 1, H, W, device=device, dtype=torch.float32)
+    for k in range(K):
+        mask = cp.checkpoint(
+            step, mask, params[:, k, :], confidence[:, k, :],
+            use_reentrant=False,
+        )
+    return mask
