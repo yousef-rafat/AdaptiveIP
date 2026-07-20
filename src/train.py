@@ -49,8 +49,8 @@ def mirage_loss_function(
 
     # dynamic inverse scaling and normalization of the losses
     # so the worse case is a 3.0 loss
+    stacked_losses = torch.stack([pixel_loss, mag_loss, sparse_loss])
     with torch.no_grad():
-        stacked_losses = torch.stack([pixel_loss, mag_loss, sparse_loss])
         weights = stacked_losses.mean() / stacked_losses.detach().clamp(min=1e-4)
         weights = weights / weights.mean()
     loss = (stacked_losses * weights).sum()
