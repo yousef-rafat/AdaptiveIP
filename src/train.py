@@ -28,7 +28,6 @@ def mirage_loss_function(
         restored_fft, clean_fft, moire_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
         clean_batch, img_updated, alpha_temporal=0.01, is_video=False
 ):
-
     heatmap, params = raw_model_out
     pixel_loss = F.l1_loss(clean_batch, img_updated)
 
@@ -40,28 +39,24 @@ def mirage_loss_function(
     mag_loss = (torch.abs(restored_mag - clean_mag) * excess_mask).sum() / (excess_mask.sum() + 1e-8)
 
     with torch.no_grad():
-        log_excess = (moire_lp - clean_img_lp).clamp(min=0.0)
-        log_excess = log_excess / (log_excess.amax(dim=(-2, -1), keepdim=True) + 1e-8)
+        target_heatmap = (moire_lp - clean_img_lp).clamp(min=0.0)
+        target_heatmap = target_heatmap.mean(dim=1, keepdim=True)
+        target_heatmap = target_heatmap / (target_heatmap.amax(dim=(-2, -1), keepdim=True) + 1e-8)
 
-        penalty_mask = (1 - log_excess).clamp(0.0, 1.0).mean(dim=1, keepdim=True)
-
-    sparse_loss = (heatmap * penalty_mask).mean()
+    heatmap_loss = F.l1_loss(heatmap, target_heatmap)
 
     # dynamic inverse scaling and normalization of the losses
     # so the worse case is a 3.0 loss
-    stacked_losses = torch.stack([pixel_loss, mag_loss, sparse_loss])
+    stacked_losses = torch.stack([pixel_loss, mag_loss])
     with torch.no_grad():
         weights = stacked_losses.mean() / stacked_losses.detach().clamp(min=1e-4)
         weights = weights / weights.mean()
-    loss = (stacked_losses * weights).sum()
+    loss = (stacked_losses * weights).sum() + heatmap_loss
 
     loss_temp = 0.0
     if is_video:
-        # Now we enforce temporal consistency on the heatmap and parameters
         H_map = heatmap.view(B, T, 1, heatmap.size(-2), heatmap.size(-1))
         P_map = params.view(B, T, 3, params.size(-2), params.size(-1))
-        
-        # Penalize the heatmap and params from changing frame-to-frame
         loss_temp = (F.l1_loss(H_map[:, 1:], H_map[:, :-1]) + 
                      F.l1_loss(P_map[:, 1:], P_map[:, :-1])) * alpha_temporal
 
