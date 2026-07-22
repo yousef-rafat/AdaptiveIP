@@ -77,11 +77,16 @@ def get_dc_mask(H, W, device):
     return pixel_space_r
 
 def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_video=False):
+
     n_r = 128
     n_theta = 128
     K = 16
     ksize = 31
-    f_min, f_max = 1/3840, 0.707
+
+    f_min, f_max = 0.01, 0.707 
+    GLOBAL_MIN = -5
+    GLOBAL_MAX = 5
+
     if moire_batch.ndim == 4:
         moire_batch = moire_batch.unsqueeze(0)
     if clean_batch.ndim == 4:
@@ -108,10 +113,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     spectral_residual_mag = spectral_residual(ksize, mag_from_moire)
     del mag_from_moire
 
-    min_mag = spectral_residual_mag.view(BT, C, -1).min(dim = 2).values.view(BT, C, 1, 1).detach()
-    max_mag = spectral_residual_mag.view(BT, C, -1).max(dim = 2).values.view(BT, C, 1, 1).detach()
-
-    moire_fft_mag = (spectral_residual_mag - min_mag) / (max_mag - min_mag + 1e-8)
+    moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
     del spectral_residual_mag
 
     dummy = torch.zeros(1, device=device, requires_grad=True)
@@ -126,6 +128,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     )
     del moire_fft_mag
 
+    # topk logic + subpixel precision handling from the model
     log_r_vals = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
     theta_vals = torch.linspace(0, 2 * torch.pi * (1 - (1/n_theta)), n_theta, device=device)
     grid_log_r, grid_theta = torch.meshgrid(log_r_vals, theta_vals, indexing='ij')
@@ -194,7 +197,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     if call_loss:
         with torch.no_grad():
             clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8))
-            clean_img_mag = (clean_img_mag - min_mag) / (max_mag - min_mag + 1e-8)
+            clean_img_mag = (clean_img_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
             clean_img_lp = to_log_polar(clean_img_mag)
 
         loss = mirage_loss_function(
