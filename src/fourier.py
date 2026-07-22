@@ -161,7 +161,7 @@ def render_notch_filter(params, image_shape, confidence,
         sin_t = torch.sin(theta)
         sr    = log_sr.exp().clamp(*sigma_range)
         st    = log_st.exp().clamp(*sigma_range)
-        d     = torch.sigmoid(depth) * conf_k   # confidence restored — keeps heatmap's gradient path alive
+        d     = (torch.sigmoid(depth) * conf_k).clamp(0.0, 1.0)
 
         p  =  uu * cos_t + vv * sin_t
         q  = -uu * sin_t + vv * cos_t

@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
+import torch.nn.functional as F
 from fourier import synthesize_physical_moire, fft2
 
 def debug_oracle_visuals(moire_lp, clean_lp, log_excess, content_weight, lp_mask_raw):
@@ -66,3 +67,42 @@ def test_moire_generation(frequency_domain=False):
 
     plt.tight_layout()
     plt.show()
+
+
+def get_normalization(dataset):
+    global_min = float('inf')
+    global_max = float('-inf')
+    ksize = 31
+
+    def spectral_residual(ksize, input):
+        pad = ksize // 2    
+        mag = F.pad(input, (pad, pad, pad, pad), mode="circular")
+        mag_blurred = F.avg_pool2d(mag, kernel_size=ksize, stride=1, padding=0)
+        return input - mag_blurred
+
+    for i, (moire, clean) in enumerate(dataset):
+        # assume shape is (1, T, C, H, W), squeeze the batch dim
+        moire = moire.squeeze(0)
+        clean = clean.squeeze(0)
+        
+        moire_fft = torch.fft.fft2(moire)
+        moire_mag = torch.log(torch.abs(moire_fft) + 1e-8)
+        moire_res = spectral_residual(ksize, moire_mag)
+    
+        clean_fft = torch.fft.fft2(clean)
+        clean_mag = torch.log(torch.abs(clean_fft) + 1e-8)
+        clean_res = spectral_residual(ksize, clean_mag)
+        
+        batch_min = torch.min(moire_res.min(), clean_res.min()).item()
+        batch_max = torch.max(moire_res.max(), clean_res.max()).item()
+        
+        if batch_min < global_min:
+            global_min = batch_min
+        if batch_max > global_max:
+            global_max = batch_max
+
+    print(f"Dataset analysis complete. Scanned {i+1} pairs.")
+    print(f"GLOBAL_MIN = {global_min}")
+    print(f"GLOBAL_MAX = {global_max}")
+    
+    return global_min, global_max

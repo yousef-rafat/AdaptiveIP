@@ -25,7 +25,7 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 def mirage_loss_function(
-        restored_fft, clean_fft, moire_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
+        restored_fft, clean_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
         clean_batch, img_updated, alpha_temporal=0.01, is_video=False
 ):
     heatmap, params = raw_model_out
@@ -33,25 +33,24 @@ def mirage_loss_function(
 
     restored_mag = torch.log(torch.abs(restored_fft) + 1e-8)
     clean_mag = torch.log(torch.abs(clean_fft) + 1e-8)
-    moire_mag = torch.log(torch.abs(moire_fft) + 1e-8)
 
-    excess_mask = torch.sigmoid((moire_mag - clean_mag) * 10.0) 
-    mag_loss = (torch.abs(restored_mag - clean_mag) * excess_mask).sum() / (excess_mask.sum() + 1e-8)
+    mag_loss = F.l1_loss(restored_mag, clean_mag)
 
     with torch.no_grad():
         target_heatmap = (moire_lp - clean_img_lp).clamp(min=0.0)
         target_heatmap = target_heatmap.mean(dim=1, keepdim=True)
+        target_heatmap = target_heatmap ** 2
         target_heatmap = target_heatmap / (target_heatmap.amax(dim=(-2, -1), keepdim=True) + 1e-8)
 
     heatmap_loss = F.l1_loss(heatmap, target_heatmap)
 
     # dynamic inverse scaling and normalization of the losses
     # so the worse case is a 3.0 loss
-    stacked_losses = torch.stack([pixel_loss, mag_loss])
+    stacked_losses = torch.stack([pixel_loss, mag_loss, heatmap_loss])
     with torch.no_grad():
         weights = stacked_losses.mean() / stacked_losses.detach().clamp(min=1e-4)
         weights = weights / weights.mean()
-    loss = (stacked_losses * weights).sum() + heatmap_loss
+    loss = (stacked_losses * weights).sum()
 
     loss_temp = 0.0
     if is_video:
@@ -83,9 +82,9 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     K = 16
     ksize = 31
 
-    f_min, f_max = 0.01, 0.707 
-    GLOBAL_MIN = -5
-    GLOBAL_MAX = 5
+    f_min, f_max = 0.01, 0.707
+    GLOBAL_MIN = -10.5
+    GLOBAL_MAX = 40.0
 
     if moire_batch.ndim == 4:
         moire_batch = moire_batch.unsqueeze(0)
@@ -110,7 +109,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
         del mag
         return input - mag_blurred
 
-    spectral_residual_mag = spectral_residual(ksize, mag_from_moire)
+    spectral_residual_mag = spectral_residual(ksize, mag_from_moire).clamp(GLOBAL_MIN, GLOBAL_MAX)
     del mag_from_moire
 
     moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
@@ -119,7 +118,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     dummy = torch.zeros(1, device=device, requires_grad=True)
 
     def to_log_polar_and_model(moire_fft_mag, dummy):
-        moire_lp = to_log_polar(moire_fft_mag, n_r=n_r, n_theta=n_theta)
+        moire_lp = to_log_polar(moire_fft_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
         heat, off, par = model(moire_lp)
         return heat, off, par, moire_lp
     
@@ -165,7 +164,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     confidence = topk_vals.squeeze(1).unsqueeze(-1)
     
     # Chunk the mask rendering to save peak memory
-    returned_mask = render_notch_filter(notch_params, (H, W), confidence=confidence, chunk_size=4)
+    returned_mask = render_notch_filter(notch_params, (H, W), confidence=confidence, sigma_range=(0.6, 8.0), chunk_size=4)
 
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
@@ -196,12 +195,12 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     loss = None
     if call_loss:
         with torch.no_grad():
-            clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8))
+            clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8)).clamp(GLOBAL_MIN, GLOBAL_MAX)
             clean_img_mag = (clean_img_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
-            clean_img_lp = to_log_polar(clean_img_mag)
+            clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
 
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, moire_fft_img, (heatmap, params), moire_lp, 
+            fft_img_updated, fft_clean_img, (heatmap, params), moire_lp, 
             clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
         )
 
