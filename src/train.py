@@ -25,8 +25,8 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 def mirage_loss_function(
-        restored_fft, clean_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
-        clean_batch, img_updated, alpha_temporal=0.01, is_video=False
+        restored_fft, clean_fft, moire_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
+        clean_batch, img_updated, attentuation_mask, ideal_mask, alpha_temporal=0.01, is_video=False
 ):
     heatmap, params = raw_model_out
     pixel_loss = F.l1_loss(clean_batch, img_updated)
@@ -39,18 +39,23 @@ def mirage_loss_function(
     with torch.no_grad():
         target_heatmap = (moire_lp - clean_img_lp).clamp(min=0.0)
         target_heatmap = target_heatmap.mean(dim=1, keepdim=True)
-        target_heatmap = target_heatmap ** 2
+        target_heatmap = target_heatmap ** 2 
         target_heatmap = target_heatmap / (target_heatmap.amax(dim=(-2, -1), keepdim=True) + 1e-8)
 
     heatmap_loss = F.l1_loss(heatmap, target_heatmap)
 
-    # dynamic inverse scaling and normalization of the losses
-    # so the worse case is a 3.0 loss
-    stacked_losses = torch.stack([pixel_loss, mag_loss, heatmap_loss])
+    # ideal mask loss for helping the depth and sigma parameters of the notch filter
     with torch.no_grad():
-        weights = stacked_losses.mean() / stacked_losses.detach().clamp(min=1e-4)
-        weights = weights / weights.mean()
-    loss = (stacked_losses * weights).sum()
+        moire_abs = torch.abs(moire_fft)
+        clean_abs = torch.abs(clean_fft)
+        excess_mask_cartesian = torch.sigmoid((torch.log(moire_abs+1e-8) - torch.log(clean_abs+1e-8)) * 10.0)
+        excess_mask_cartesian = excess_mask_cartesian.mean(dim=1, keepdim=True) # (BT, 1, H, W)
+
+    # Both attentuation_mask and ideal_mask are 1-channel here!
+    mask_loss = (torch.abs(attentuation_mask - ideal_mask) * excess_mask_cartesian).sum() / (excess_mask_cartesian.sum() + 1e-8)
+
+    w_mag = 0.1
+    loss = pixel_loss + (w_mag * mag_loss) + heatmap_loss + mask_loss
 
     loss_temp = 0.0
     if is_video:
@@ -65,15 +70,14 @@ _cache = {}
 
 # protect the dc and low frequencies are moire live in the mid-to-high frequencies
 def get_dc_mask(H, W, device):
-    if "dc_mask" not in _cache:
+    cache_key = (H, W, str(device))
+    if cache_key not in _cache:
         ys = torch.linspace(-1, 1, H, device=device)
         xs = torch.linspace(-1, 1, W, device=device)
         yy, xx = torch.meshgrid(ys, xs, indexing='ij')
         pixel_space_r = torch.sqrt((xx * W/2) ** 2 + (yy * H/2) ** 2).unsqueeze(0).unsqueeze(0)
-        _cache["dc_mask"] = pixel_space_r
-    else:
-        pixel_space_r = _cache["dc_mask"]
-    return pixel_space_r
+        _cache[cache_key] = pixel_space_r
+    return _cache[cache_key]
 
 def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_video=False):
 
@@ -127,7 +131,6 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     )
     del moire_fft_mag
 
-    # topk logic + subpixel precision handling from the model
     log_r_vals = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
     theta_vals = torch.linspace(0, 2 * torch.pi * (1 - (1/n_theta)), n_theta, device=device)
     grid_log_r, grid_theta = torch.meshgrid(log_r_vals, theta_vals, indexing='ij')
@@ -154,39 +157,41 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     final_theta = base_theta.squeeze(1) + gathered_offsets[:, 1, :]
     
     notch_params = torch.stack([
-        final_log_r, 
-        final_theta, 
-        gathered_params[:, 0, :], 
-        gathered_params[:, 1, :], 
-        gathered_params[:, 2, :]  
+        final_log_r, final_theta, gathered_params[:, 0, :], gathered_params[:, 1, :], gathered_params[:, 2, :]  
     ], dim=-1) 
     
     confidence = topk_vals.squeeze(1).unsqueeze(-1)
     
-    # Chunk the mask rendering to save peak memory
     returned_mask = render_notch_filter(notch_params, (H, W), confidence=confidence, sigma_range=(0.6, 8.0), chunk_size=4)
 
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
 
+    # attentuation_mask is (BT, 1, H, W)
     attentuation_mask = returned_mask * (1 - dc_protect) + dc_protect
     del returned_mask
-    attentuation_mask = attentuation_mask.expand(-1, C, -1, -1)
 
+    # Compute mean/std BEFORE expanding to 3 channels
     mean = attentuation_mask.detach().mean().item()
     std = attentuation_mask.detach().abs().std().item()
 
-    # Chunk the multiplication to save peak memory
+    fft_clean_img = fft2(clean_batch)
+    with torch.no_grad():
+        eps = 1e-6 * torch.abs(moire_fft_img).mean()
+        ideal_mask = (torch.abs(fft_clean_img) / (torch.abs(moire_fft_img) + eps)).clamp(0.0, 1.0)
+        ideal_mask = ideal_mask.mean(dim=1, keepdim=True)
+
+    # Expand to 3 channels for the FFT multiplication
+    attentuation_mask_expanded = attentuation_mask.expand(-1, C, -1, -1)
+
     fft_img_updated_chunks = []
     chunk = 4
     for i in range(0, BT, chunk):
-        mask_chunk = attentuation_mask[i:i+chunk]
+        mask_chunk = attentuation_mask_expanded[i:i+chunk]
         fft_chunk = moire_fft_img[i:i+chunk]
         fft_img_updated_chunks.append(fft_chunk * mask_chunk)
     fft_img_updated = torch.cat(fft_img_updated_chunks, dim=0)
-    del fft_img_updated_chunks, attentuation_mask
-
-    fft_clean_img = fft2(clean_batch)
+    del fft_img_updated_chunks, attentuation_mask_expanded
 
     img_updated = ifft2(fft_img_updated)
     if torch.is_complex(img_updated):
@@ -199,9 +204,10 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
             clean_img_mag = (clean_img_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
             clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
 
+        # Pass the UNEXPANDED 1-channel attentuation_mask to keep mask_loss math clean
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, (heatmap, params), moire_lp, 
-            clean_img_lp, B, T, clean_batch, img_updated, is_video=is_video
+            fft_img_updated, fft_clean_img, moire_fft_img, (heatmap, params), moire_lp, 
+            clean_img_lp, B, T, clean_batch, img_updated, attentuation_mask, ideal_mask, is_video=is_video
         )
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
