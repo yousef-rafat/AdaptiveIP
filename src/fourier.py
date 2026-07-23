@@ -131,8 +131,7 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
         return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
 
 # model predicts a notch filter to remove the moire
-def render_notch_filter(params, image_shape, confidence,
-                        min_radius=2.0, sigma_range=(0.6, 64.0), chunk_size=4):
+def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 64.0), chunk_size=4):
     device = params.device
     H, W = image_shape
     min_dim = min(H, W)
@@ -146,7 +145,7 @@ def render_notch_filter(params, image_shape, confidence,
     uu = u.view(1, 1, H, W)
     vv = v.view(1, 1, H, W)
 
-    def step(mask, params_k, conf_k):
+    def step(mask, params_k):
         b = params_k.shape[0]   # chunk-local batch size not the outer B
         log_r, theta, log_sr, log_st, depth = params_k.float().unbind(-1)
         log_r  = log_r.view(b, 1, 1, 1)
@@ -154,14 +153,13 @@ def render_notch_filter(params, image_shape, confidence,
         log_sr = log_sr.view(b, 1, 1, 1)
         log_st = log_st.view(b, 1, 1, 1)
         depth  = depth.view(b, 1, 1, 1)
-        conf_k = conf_k.view(b, 1, 1, 1)
 
         r     = (log_r.exp() * min_dim).clamp(min=min_radius)
         cos_t = torch.cos(theta)
         sin_t = torch.sin(theta)
         sr    = log_sr.exp().clamp(*sigma_range)
         st    = log_st.exp().clamp(*sigma_range)
-        d     = (torch.sigmoid(depth) * conf_k).clamp(0.0, 1.0)
+        d     = torch.sigmoid(depth).clamp(0.0, 1.0)
 
         p  =  uu * cos_t + vv * sin_t
         q  = -uu * sin_t + vv * cos_t
@@ -178,12 +176,8 @@ def render_notch_filter(params, image_shape, confidence,
     masks = []
     for i in range(0, B, chunk_size):
         params_chunk = params[i:i+chunk_size]
-        conf_chunk = confidence[i:i+chunk_size]
         mask = torch.ones(params_chunk.shape[0], 1, H, W, device=device, dtype=torch.float32)
         for k in range(K):
-            mask = cp.checkpoint(
-                step, mask, params_chunk[:, k, :], conf_chunk[:, k, :],
-                use_reentrant=False,
-            )
+            mask = cp.checkpoint(step, mask, params_chunk[:, k, :], use_reentrant=False,)
         masks.append(mask)
     return torch.cat(masks, dim=0)

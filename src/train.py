@@ -160,9 +160,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
         final_log_r, final_theta, gathered_params[:, 0, :], gathered_params[:, 1, :], gathered_params[:, 2, :]  
     ], dim=-1) 
     
-    confidence = topk_vals.squeeze(1).unsqueeze(-1)
-    
-    returned_mask = render_notch_filter(notch_params, (H, W), confidence=confidence, sigma_range=(0.6, 8.0), chunk_size=4)
+    returned_mask = render_notch_filter(notch_params, (H, W), sigma_range=(0.6, 8.0), chunk_size=4)
 
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
