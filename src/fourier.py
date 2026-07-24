@@ -171,7 +171,9 @@ def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 6
         rho2_m = ppr * ppr + qst2
 
         g_pair = torch.exp(-0.5 * rho2_p) + torch.exp(-0.5 * rho2_m)
-        return mask * (1.0 - d * g_pair)
+
+        filter_val = (1.0 - d * g_pair).clamp(0.0, 1.0) 
+        return mask * filter_val
 
     masks = []
     for i in range(0, B, chunk_size):

@@ -59,9 +59,17 @@ class SpectralAttenuationNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
-        nn.init.zeros_(self.out_conv.weight)
-        nn.init.constant_(self.out_conv.bias[0], -4.0)
-        nn.init.constant_(self.out_conv.bias[5], -4.0)
+        with torch.no_grad():
+            nn.init.zeros_(self.out_conv.weight)
+            self.out_conv.bias[0] = 0.0  
+            self.out_conv.bias[1] = 0.0  
+            self.out_conv.bias[2] = 0.0  
+            
+            # log_st, log_sr -> start at 2.0 (exp(2.0) = 7.38 pixel wide blob)
+            self.out_conv.bias[3] = 2.0  
+            self.out_conv.bias[4] = 2.0  
+
+            self.out_conv.bias[5] = 0.0  
     
     def count_parameters(self):
         return sum(param.numel() for param in self.parameters())

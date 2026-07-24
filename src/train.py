@@ -24,38 +24,23 @@ class MirageReturn:
     mask_std: int
     loss: torch.Tensor = None
 
-def mirage_loss_function(
-        restored_fft, clean_fft, moire_fft, raw_model_out, moire_lp, clean_img_lp, B, T,
-        clean_batch, img_updated, attentuation_mask, ideal_mask, alpha_temporal=0.01, is_video=False
-):
+def mirage_loss_function(restored_fft, clean_fft, moire_lp, clean_img_lp, raw_model_out, image_shape, alpha_temporal=0.01, is_video=False):
     heatmap, params = raw_model_out
-    pixel_loss = F.l1_loss(clean_batch, img_updated)
+    B, T, H, W = image_shape
 
-    restored_mag = torch.log(torch.abs(restored_fft) + 1e-8)
-    clean_mag = torch.log(torch.abs(clean_fft) + 1e-8)
+    diff = restored_fft - clean_fft
+    loss = (diff.real ** 2 + diff.imag ** 2).mean() / (H * W)
 
-    mag_loss = F.l1_loss(restored_mag, clean_mag)
-
+    # since topk is non-differentiable, this is the only signal that
+    # teaches the model where to put the notches
     with torch.no_grad():
         target_heatmap = (moire_lp - clean_img_lp).clamp(min=0.0)
         target_heatmap = target_heatmap.mean(dim=1, keepdim=True)
         target_heatmap = target_heatmap ** 2 
         target_heatmap = target_heatmap / (target_heatmap.amax(dim=(-2, -1), keepdim=True) + 1e-8)
 
-    heatmap_loss = F.l1_loss(heatmap, target_heatmap)
-
-    # ideal mask loss for helping the depth and sigma parameters of the notch filter
-    with torch.no_grad():
-        moire_abs = torch.abs(moire_fft)
-        clean_abs = torch.abs(clean_fft)
-        excess_mask_cartesian = torch.sigmoid((torch.log(moire_abs+1e-8) - torch.log(clean_abs+1e-8)) * 10.0)
-        excess_mask_cartesian = excess_mask_cartesian.mean(dim=1, keepdim=True) # (BT, 1, H, W)
-
-    # Both attentuation_mask and ideal_mask are 1-channel here!
-    mask_loss = (torch.abs(attentuation_mask - ideal_mask) * excess_mask_cartesian).sum() / (excess_mask_cartesian.sum() + 1e-8)
-
-    w_mag = 0.1
-    loss = pixel_loss + (w_mag * mag_loss) + heatmap_loss + mask_loss
+    heatmap_loss = F.l1_loss(heatmap, target_heatmap)    
+    loss = loss + heatmap_loss
 
     loss_temp = 0.0
     if is_video:
@@ -138,7 +123,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     grid_theta = grid_theta.reshape(1, 1, n_r, n_theta)
 
     flat_heatmap = heatmap.view(BT, 1, -1)
-    topk_vals, topk_indices = torch.topk(flat_heatmap, K, dim=2)
+    _, topk_indices = torch.topk(flat_heatmap, K, dim=2)
 
     flat_log_r = grid_log_r.reshape(1, 1, -1).expand(BT, 1, -1)
     flat_theta = grid_theta.reshape(1, 1, -1).expand(BT, 1, -1)
@@ -160,7 +145,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
         final_log_r, final_theta, gathered_params[:, 0, :], gathered_params[:, 1, :], gathered_params[:, 2, :]  
     ], dim=-1) 
     
-    returned_mask = render_notch_filter(notch_params, (H, W), sigma_range=(0.6, 8.0), chunk_size=4)
+    returned_mask = render_notch_filter(notch_params, (H, W), sigma_range=(0.6, 16.0), chunk_size=4)
 
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
@@ -202,10 +187,8 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
             clean_img_mag = (clean_img_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
             clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
 
-        # Pass the UNEXPANDED 1-channel attentuation_mask to keep mask_loss math clean
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, moire_fft_img, (heatmap, params), moire_lp, 
-            clean_img_lp, B, T, clean_batch, img_updated, attentuation_mask, ideal_mask, is_video=is_video
+            fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, params), (B, T, H, W), is_video=is_video
         )
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
@@ -254,7 +237,7 @@ def split_decay(model, weight_decay, lr=1e-3):
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim <= 1 or "bias" in name or "norm" in name or "out_conv" in name:
+        if p.ndim <= 1 or "bias" in name or "norm" in name:
             no_decay.append(p)
         else:
             decay.append(p)
