@@ -71,6 +71,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     K = 16
     ksize = 31
 
+    sigma_min, sigma_max = 0.6, 16.0
     f_min, f_max = 0.01, 0.707
     GLOBAL_MIN = -10.5
     GLOBAL_MAX = 40.0
@@ -145,7 +146,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
         final_log_r, final_theta, gathered_params[:, 0, :], gathered_params[:, 1, :], gathered_params[:, 2, :]  
     ], dim=-1) 
     
-    returned_mask = render_notch_filter(notch_params, (H, W), sigma_range=(0.6, 16.0), chunk_size=4)
+    returned_mask = render_notch_filter(notch_params, (H, W), sigma_range=(sigma_min, sigma_max), chunk_size=4)
 
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
@@ -159,12 +160,6 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     std = attentuation_mask.detach().abs().std().item()
 
     fft_clean_img = fft2(clean_batch)
-    with torch.no_grad():
-        eps = 1e-6 * torch.abs(moire_fft_img).mean()
-        ideal_mask = (torch.abs(fft_clean_img) / (torch.abs(moire_fft_img) + eps)).clamp(0.0, 1.0)
-        ideal_mask = ideal_mask.mean(dim=1, keepdim=True)
-
-    # Expand to 3 channels for the FFT multiplication
     attentuation_mask_expanded = attentuation_mask.expand(-1, C, -1, -1)
 
     fft_img_updated_chunks = []
@@ -190,6 +185,15 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
         loss = mirage_loss_function(
             fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, params), (B, T, H, W), is_video=is_video
         )
+
+        log_sr_raw = gathered_params[:, 0, :]
+        log_st_raw = gathered_params[:, 1, :]
+        sr = log_sr_raw.exp()
+        st = log_st_raw.exp()
+        excess_sr = (sr - sigma_max).clamp(min=0) + (sigma_min - sr).clamp(min=0)
+        excess_st = (st - sigma_max).clamp(min=0) + (sigma_min - st).clamp(min=0)
+        param_reg_loss = (excess_sr**2 + excess_st**2).mean()
+        loss = loss + (0.01 * param_reg_loss)
 
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
 
