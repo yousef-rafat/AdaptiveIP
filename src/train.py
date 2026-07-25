@@ -26,10 +26,17 @@ class MirageReturn:
 
 def mirage_loss_function(restored_fft, clean_fft, moire_lp, clean_img_lp, raw_model_out, image_shape, alpha_temporal=0.01, is_video=False):
     heatmap, params = raw_model_out
-    B, T, H, W = image_shape
+    B, T = image_shape
 
     diff = restored_fft - clean_fft
-    loss = (diff.real ** 2 + diff.imag ** 2).mean() / (H * W)
+        
+    # mask out the DC component (0,0 pixel) to ignore global brightness shifts (more stable training)
+    dc_mask = torch.ones_like(diff, dtype=torch.bool)
+    dc_mask[..., 0, 0] = False
+    
+    epsilon = 1e-3
+    charbonnier = torch.sqrt(diff.real ** 2 + diff.imag ** 2 + epsilon**2)
+    loss = charbonnier[dc_mask].mean()
 
     # since topk is non-differentiable, this is the only signal that
     # teaches the model where to put the notches
@@ -183,7 +190,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
             clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
 
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, params), (B, T, H, W), is_video=is_video
+            fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, params), (B, T), is_video=is_video
         )
 
         log_sr_raw = gathered_params[:, 0, :]
@@ -215,7 +222,7 @@ def download_imagenet(dest_dir="./data"):
     return os.path.join(extracted_path, "train")
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
-    fig, ax = plt.subplots(1, 3, figsize=(18, 6))
+    _, ax = plt.subplots(1, 3, figsize=(18, 6))
 
     if torch.is_complex(cleaned_img):
         cleaned_img = cleaned_img.real
@@ -303,7 +310,7 @@ def train(is_video = False):
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
 
     num_epochs = 30
-    optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=5e-4))
+    optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=1e-3))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
     optimizer.state.clear()
 
@@ -312,7 +319,7 @@ def train(is_video = False):
     noop_calc_done = False
     best_val_loss = None
     ema_std = ema_mean = ema_loss = 0.95
-    accum_grad = 1
+    accum_grad = 4
 
     if local_rank == 0:
         print("started training")
