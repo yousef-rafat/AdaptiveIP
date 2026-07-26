@@ -3,7 +3,6 @@ import triton
 import numpy as np
 import triton.language as tl
 import torch.nn.functional as F
-import torch.utils.checkpoint as cp
 from farneback_flow import get_farneback
 from anisotropic_interpolation import anisotropic_ewa_triton
 

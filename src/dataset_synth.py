@@ -222,8 +222,6 @@ class MirageDataset(torch.utils.data.Dataset):
         self.file_paths = list(zip(iterator, iterator))
         self._cache_dir = "/dev/shm/mirage_cache"
 
-        self.saved_crops = {}
-
         self._crop_coord_dir = "/dev/shm/mirage_crop_coords"
         if self.local_rank == 0:
             os.makedirs(self._crop_coord_dir, exist_ok=True)
