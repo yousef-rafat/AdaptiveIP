@@ -84,7 +84,7 @@ def _spectral_prominence_rfft(mag, size, min_wavelength, max_wavelength, peak_ra
                             ring_count += 1
                     ring_avg = ring_sum / ring_count
                     ratio = val / (ring_avg + 1e-8)
-                    if ratio > local_max:
+                    if ratio > local_max:  # noqa: PLR1730
                         local_max = ratio
         thread_max[i] = local_max
  
@@ -153,10 +153,13 @@ def _has_enough_moire(clean_rgb, noise_rgb,
                            prom_threshold=6.0,
                            independence_threshold=0.4,
                            percentile_sample_size=20000,
-                           _rng=np.random.default_rng(0)):
+                           _rng=None):
     # uses spectral prominence and indendence ratio with energy calculate
     # and indepedent ratio to calculate if the crop has enough high-energy moire
 
+    if _rng is None:
+        _rng = np.random.default_rng(0)
+    
     # get gray
     diff = np.abs(noise_rgb.astype(np.int16) - clean_rgb.astype(np.int16)).astype(np.uint8)
     diff_gray = rgb_to_gray_fast_int(diff).astype(np.float32)
@@ -276,7 +279,7 @@ class MirageDataset(torch.utils.data.Dataset):
                     img = f1.read()
                     noise = f2.read()
                 return img, noise
-            except Exception:
+            except Exception:  # noqa: BLE001
                 return None
 
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
@@ -349,7 +352,7 @@ class MirageDataset(torch.utils.data.Dataset):
 
         T, H, W, _ = vid.shape
         if T < self.seq_len:
-            logging.warning("Video Sequence is shorted than self.seq_len: " + self.seq_len)
+            logging.warning("Video Sequence is shorted than self.seq_len: " + self.seq_len)  # noqa: LOG015
             return None
         
         random_start = np.random.randint(0, T - self.seq_len + 1)
@@ -397,7 +400,7 @@ class MirageDataset(torch.utils.data.Dataset):
         img = torch.from_numpy(img).permute(0, 3, 1, 2)
         noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
         
-        if self.agument:
+        if self.agument:  # noqa: SIM102
             # horizontal flip
             if np.random.rand() > 0.5:
                 img = torch.flip(img, dims=[3])

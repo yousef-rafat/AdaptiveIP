@@ -1,5 +1,7 @@
 import torch
+import triton
 import numpy as np
+import triton.language as tl
 import torch.nn.functional as F
 import torch.utils.checkpoint as cp
 from farneback_flow import get_farneback
@@ -131,55 +133,87 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
         return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
 
 # model predicts a notch filter to remove the moire
-def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 64.0), chunk_size=4):
-    device = params.device
-    H, W = image_shape
-    min_dim = min(H, W)
-    B, K, _ = params.shape
+@triton.jit
+def _render_notch_kernel(
+    params_ptr, out_ptr,
+    H, W, K,
+    min_dim, min_radius, sigma_min, sigma_max,
+    stride_pb, stride_pk, stride_p5,
+    stride_ob, stride_oh, stride_ow,
+    BLOCK_H: tl.constexpr, BLOCK_W: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_w = tl.program_id(2)
 
-    v, u = torch.meshgrid(
-        torch.arange(H, device=device, dtype=torch.float32) - H / 2.0,
-        torch.arange(W, device=device, dtype=torch.float32) - W / 2.0,
-        indexing="ij",
-    )
-    uu = u.view(1, 1, H, W)
-    vv = v.view(1, 1, H, W)
+    h_idx = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    w_idx = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    def step(mask, params_k):
-        b = params_k.shape[0]   # chunk-local batch size not the outer B
-        log_r, theta, log_sr, log_st, depth = params_k.float().unbind(-1)
-        log_r  = log_r.view(b, 1, 1, 1)
-        theta  = theta.view(b, 1, 1, 1)
-        log_sr = log_sr.view(b, 1, 1, 1)
-        log_st = log_st.view(b, 1, 1, 1)
-        depth  = depth.view(b, 1, 1, 1)
+    u = w_idx.to(tl.float32) - (W * 0.5)
+    v = h_idx.to(tl.float32) - (H * 0.5)
+    uu = u[None, :]
+    vv = v[:, None]
 
-        r     = (log_r.exp() * min_dim).clamp(min=min_radius)
-        cos_t = torch.cos(theta)
-        sin_t = torch.sin(theta)
-        sr    = log_sr.exp().clamp(*sigma_range)
-        st    = log_st.exp().clamp(*sigma_range)
-        d     = torch.sigmoid(depth).clamp(0.0, 1.0)
+    out_off = pid_b * stride_ob + h_idx[:, None] * stride_oh + w_idx[None, :] * stride_ow
+    valid = (h_idx[:, None] < H) & (w_idx[None, :] < W)
+    base_p = params_ptr + pid_b * stride_pb
 
-        p  =  uu * cos_t + vv * sin_t
-        q  = -uu * sin_t + vv * cos_t
+    mask = tl.full((BLOCK_H, BLOCK_W), 1.0, dtype=tl.float32)
+
+    for k in range(K):
+        p_ptr = base_p + k * stride_pk
+        log_r  = tl.load(p_ptr + 0 * stride_p5)
+        theta  = tl.load(p_ptr + 1 * stride_p5)
+        log_sr = tl.load(p_ptr + 2 * stride_p5)
+        log_st = tl.load(p_ptr + 3 * stride_p5)
+        depth  = tl.load(p_ptr + 4 * stride_p5)
+
+        r     = tl.maximum(tl.exp(log_r) * min_dim, min_radius)
+        cos_t = tl.cos(theta)
+        sin_t = tl.sin(theta)
+        sr    = tl.minimum(tl.maximum(tl.exp(log_sr), sigma_min), sigma_max)
+        st    = tl.minimum(tl.maximum(tl.exp(log_st), sigma_min), sigma_max)
+        sig   = 1.0 / (1.0 + tl.exp(-depth))
+        d     = tl.minimum(tl.maximum(0.5 + 0.5 * sig, 0.0), 1.0)
+
+        p =  uu * cos_t + vv * sin_t
+        q = -uu * sin_t + vv * cos_t
 
         pmr  = (p - r) / sr
         ppr  = (p + r) / sr
-        qst2 = (q / st) ** 2
+        
+        qst  = q / st
+        qst2 = qst * qst
+
         rho2_p = pmr * pmr + qst2
         rho2_m = ppr * ppr + qst2
 
-        g_pair = torch.exp(-0.5 * rho2_p) + torch.exp(-0.5 * rho2_m)
+        g_pair = tl.exp(-0.5 * rho2_p) + tl.exp(-0.5 * rho2_m)
+        f = 1.0 - d * g_pair
+        f = tl.minimum(tl.maximum(f, 0.0), 1.0)
 
-        filter_val = (1.0 - d * g_pair).clamp(0.0, 1.0) 
-        return mask * filter_val
+        mask = mask * f
 
-    masks = []
-    for i in range(0, B, chunk_size):
-        params_chunk = params[i:i+chunk_size]
-        mask = torch.ones(params_chunk.shape[0], 1, H, W, device=device, dtype=torch.float32)
-        for k in range(K):
-            mask = cp.checkpoint(step, mask, params_chunk[:, k, :], use_reentrant=False,)
-        masks.append(mask)
-    return torch.cat(masks, dim=0)
+    tl.store(out_ptr + out_off, mask, mask=valid)
+
+def render_notch_filter(params, image_shape, min_radius=2.0, sigma_range=(0.6, 64.0)):
+    H, W = image_shape
+    min_dim = float(min(H, W))
+    B, K, _ = params.shape
+    device = params.device
+
+    params_c = params.contiguous()
+    out = torch.empty(B, 1, H, W, device=device, dtype=torch.float32)
+    out_flat = out.view(B, H, W)
+
+    BLOCK_H, BLOCK_W = 64, 64
+    grid = (B, triton.cdiv(H, BLOCK_H), triton.cdiv(W, BLOCK_W))
+
+    _render_notch_kernel[grid](
+        params_c, out_flat, H, W, K,
+        min_dim, float(min_radius), float(sigma_range[0]), float(sigma_range[1]),
+        params_c.stride(0), params_c.stride(1), params_c.stride(2),
+        out_flat.stride(0), out_flat.stride(1), out_flat.stride(2),
+        BLOCK_H=BLOCK_H, BLOCK_W=BLOCK_W, num_warps=4, num_stages=2,
+    )
+    return out
