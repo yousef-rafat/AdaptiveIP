@@ -26,7 +26,7 @@ class MirageReturn:
 
 def mirage_loss_function(restored_fft, clean_fft, moire_lp, clean_img_lp, raw_model_out, image_shape, alpha_temporal=0.01, is_video=False):
     heatmap, params = raw_model_out
-    B, T = image_shape
+    B, T, H, W = image_shape
 
     diff = restored_fft - clean_fft
         
@@ -36,7 +36,7 @@ def mirage_loss_function(restored_fft, clean_fft, moire_lp, clean_img_lp, raw_mo
     
     epsilon = 1e-3
     charbonnier = torch.sqrt(diff.real ** 2 + diff.imag ** 2 + epsilon**2)
-    loss = charbonnier[dc_mask].mean()
+    loss = charbonnier[dc_mask].mean() / (H * W)
 
     # since topk is non-differentiable, this is the only signal that
     # teaches the model where to put the notches
@@ -190,7 +190,7 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
             clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
 
         loss = mirage_loss_function(
-            fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, params), (B, T), is_video=is_video
+            fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, params), (B, T, H, W), is_video=is_video
         )
 
         log_sr_raw = gathered_params[:, 0, :]
