@@ -24,10 +24,16 @@ class MirageReturn:
     mask_std: int
     loss: torch.Tensor = None
 
-def mirage_loss_function(moire_fft, fft_img_updated, clean_fft, moire_lp, clean_img_lp,
-                          raw_model_out, attentuation_mask, ideal_mask, image_shape, dc_protect,
-                          alpha_temporal=0.01, is_video=False):
-    heatmap, params = raw_model_out
+def soft_dice_loss(pred_mask, target_mask, smooth=1e-6):
+    intersection = (pred_mask * target_mask).sum(dim=(-2, -1))
+    union = pred_mask.sum(dim=(-2, -1)) + target_mask.sum(dim=(-2, -1))
+    dice_score = (2.0 * intersection + smooth) / (union + smooth)
+    return 1.0 - dice_score.mean()
+
+def mirage_loss_function(fft_img_updated, clean_fft, moire_lp, clean_img_lp,
+                         raw_model_out, attentuation_mask, ideal_mask, image_shape, dc_protect,
+                         alpha_temporal=0.01, is_video=False):
+    heatmap, _ = raw_model_out
     B, T = image_shape
 
     # since topk is non-differentiable, this is the only signal that
@@ -39,12 +45,7 @@ def mirage_loss_function(moire_fft, fft_img_updated, clean_fft, moire_lp, clean_
 
     heatmap_loss = F.l1_loss(heatmap, target_heatmap)
 
-    with torch.no_grad():
-        moire_abs = torch.abs(moire_fft)
-        clean_abs = torch.abs(clean_fft)
-        excess_mask_cartesian = torch.sigmoid((torch.log1p(moire_abs) - torch.log1p(clean_abs)) * 10.0).mean(dim=1, keepdim=True)
-
-    mask_loss = (torch.abs(attentuation_mask - ideal_mask) * excess_mask_cartesian).sum() / (excess_mask_cartesian.sum() + 1e-8)
+    mask_loss = soft_dice_loss(attentuation_mask, ideal_mask)
 
     fft_log_diff = torch.log1p(torch.abs(fft_img_updated)) - torch.log1p(torch.abs(clean_fft))
     fft_loss = (torch.abs(fft_log_diff) * (1 - dc_protect)).mean()
@@ -54,9 +55,7 @@ def mirage_loss_function(moire_fft, fft_img_updated, clean_fft, moire_lp, clean_
     loss_temp = 0.0
     if is_video:
         H_map = heatmap.view(B, T, 1, heatmap.size(-2), heatmap.size(-1))
-        P_map = params.view(B, T, 3, params.size(-2), params.size(-1))
-        loss_temp = (F.l1_loss(H_map[:, 1:], H_map[:, :-1]) + 
-                     F.l1_loss(P_map[:, 1:], P_map[:, :-1])) * alpha_temporal
+        loss_temp = (F.l1_loss(H_map[:, 1:], H_map[:, :-1])) * alpha_temporal
 
     return loss + loss_temp
 
@@ -73,14 +72,53 @@ def get_dc_mask(H, W, device):
         _cache[cache_key] = pixel_space_r
     return _cache[cache_key]
 
-def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_video=False):
+def refine_in_cartesian(fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7):
+    BT, K = coarse_x.shape
+    H, W = fft_mag.shape[-2:]
+    device = fft_mag.device
+    
+    # normalize to [-1, 1] for grid_sample (from [0, W-1] and [0, H-1])
+    norm_x = (2.0 * coarse_x / (W - 1)) - 1.0
+    norm_y = (2.0 * coarse_y / (H - 1)) - 1.0
+    
+    # create sampling grid
+    half = window_size // 2
+    offsets = torch.linspace(-half, half, window_size, device=device)
+    grid_y, grid_x = torch.meshgrid(offsets, offsets, indexing='ij')
+    scale_x = 2.0 / (W - 1)
+    scale_y = 2.0 / (H - 1)
+    
+    sample_x = norm_x.view(BT, K, 1, 1) + grid_x.view(1, 1, window_size, window_size) * scale_x
+    sample_y = norm_y.view(BT, K, 1, 1) + grid_y.view(1, 1, window_size, window_size) * scale_y
+    
+    grid = torch.stack([sample_x, sample_y], dim=-1).view(BT * K, window_size, window_size, 2)
+    fft_mag_exp = fft_mag.expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
+    
+    # sample the patches (differentiable)
+    patches = F.grid_sample(fft_mag_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
+    patches = patches.view(BT * K, 1, window_size, window_size)
+    
+    refine_out = refine_cnn(patches)
+    
+    # apply soft-argmax to get sub-pixel offsets
+    probs = F.softmax(refine_out.view(BT, K, 2, -1), dim=-1).view(BT, K, 2, window_size, window_size)
+    coord = torch.linspace(-1, 1, window_size, device=device).view(1, 1, 1, 1, window_size)
+    refined_offset_x = (probs[:, :, 0, :, :] * coord).sum(dim=(-2, -1)) # (BT, K)
+    refined_offset_y = (probs[:, :, 1, :, :] * coord).sum(dim=(-2, -1)) # (BT, K)
+    
+    # convert back to absolute pixel coordinates
+    refined_x = coarse_x + refined_offset_x * half
+    refined_y = coarse_y + refined_offset_y * half
+    
+    return refined_x, refined_y
+
+def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
 
     n_r = 128
     n_theta = 128
     K = 16
     ksize = 31
 
-    sigma_min, sigma_max = 4.0, 16.0
     f_min, f_max = 0.01, 0.707
     GLOBAL_MIN = -10.5
     GLOBAL_MAX = 40.0
@@ -114,17 +152,10 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
     del spectral_residual_mag
 
-    dummy = torch.zeros(1, device=device, requires_grad=True)
-
-    def to_log_polar_and_model(moire_fft_mag, dummy):
+    def to_log_polar_and_model(moire_fft_mag):
         moire_lp = to_log_polar(moire_fft_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
-        heat, off, par = model(moire_lp)
-        return heat, off, par, moire_lp
-    
-    heatmap, offsets, params, moire_lp = cp.checkpoint(
-        to_log_polar_and_model, moire_fft_mag, dummy, use_reentrant=False
-    )
-    del moire_fft_mag
+        heat, depth = model(moire_lp)
+        return heat, depth, moire_lp
 
     log_r_vals = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
     theta_vals = torch.linspace(0, 2 * torch.pi * (1 - (1/n_theta)), n_theta, device=device)
@@ -132,6 +163,11 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     grid_log_r = grid_log_r.reshape(1, 1, n_r, n_theta)
     grid_theta = grid_theta.reshape(1, 1, n_r, n_theta)
 
+    heatmap, depth_map, moire_lp = cp.checkpoint(
+        to_log_polar_and_model, moire_fft_mag, use_reentrant=False
+    )
+    
+    # topk indices in the log-polar space
     flat_heatmap = heatmap.view(BT, 1, -1)
     _, topk_indices = torch.topk(flat_heatmap, K, dim=2)
 
@@ -139,23 +175,20 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     flat_theta = grid_theta.reshape(1, 1, -1).expand(BT, 1, -1)
     base_log_r = torch.gather(flat_log_r, 2, topk_indices)
     base_theta = torch.gather(flat_theta, 2, topk_indices)
-
-    flat_offsets = offsets.view(BT, 2, -1)
-    flat_params = params.view(BT, 3, -1)
-    idx_expanded_off = topk_indices.expand(-1, 2, -1)
-    idx_expanded_par = topk_indices.expand(-1, 3, -1)
     
-    gathered_offsets = torch.gather(flat_offsets, 2, idx_expanded_off)
-    gathered_params = torch.gather(flat_params, 2, idx_expanded_par)
-
-    final_log_r = base_log_r.squeeze(1) + gathered_offsets[:, 0, :]
-    final_theta = base_theta.squeeze(1) + gathered_offsets[:, 1, :]
+    # gather depth
+    flat_depth = depth_map.view(BT, 1, -1)
+    gathered_depth = torch.gather(flat_depth, 2, topk_indices).squeeze(1) # (BT, K)
     
-    notch_params = torch.stack([
-        final_log_r, final_theta, gathered_params[:, 0, :], gathered_params[:, 1, :], gathered_params[:, 2, :]  
-    ], dim=-1) 
-
-    returned_mask = render_notch_filter(notch_params, (H, W), sigma_range=(sigma_min, sigma_max))
+    # log-polar to cartesian conversion (r * cos/sin(theta))
+    base_r = torch.exp(base_log_r.squeeze(1)) * min(H, W)
+    coarse_x = base_r * torch.cos(base_theta.squeeze(1))
+    coarse_y = base_r * torch.sin(base_theta.squeeze(1))
+    
+    # refine the coarse (x, y) locations in cartesian space
+    refined_x, refined_y = refine_in_cartesian(moire_fft_mag, coarse_x, coarse_y, model.refine_cnn, window_size=7)
+    
+    returned_mask = render_notch_filter(refined_x, refined_y, gathered_depth, (H, W), device, sigma=1.5)
 
     pixel_space_r = get_dc_mask(H, W, device)
     dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
@@ -163,10 +196,6 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     # attentuation_mask is (BT, 1, H, W)
     attentuation_mask = returned_mask * (1 - dc_protect) + dc_protect
     del returned_mask
-
-    # Compute mean/std before expanding to 3 channels
-    mean = attentuation_mask.detach().mean().item()
-    std = attentuation_mask.detach().abs().std().item()
 
     fft_clean_img = fft2(clean_batch)
     attentuation_mask_expanded = attentuation_mask.expand(-1, C, -1, -1)
@@ -184,33 +213,27 @@ def forward_pass(moire_batch, clean_batch, model, device, call_loss=True, is_vid
     if torch.is_complex(img_updated):
         img_updated = img_updated.real
 
-    loss = None
-    if call_loss:
-        with torch.no_grad():
-            clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8)).clamp(GLOBAL_MIN, GLOBAL_MAX)
-            clean_img_mag = (clean_img_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
-            clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
+    with torch.no_grad():
+        clean_img_mag = spectral_residual(ksize, torch.log(torch.abs(fft_clean_img) + 1e-8)).clamp(GLOBAL_MIN, GLOBAL_MAX)
+        clean_img_mag = (clean_img_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
+        clean_img_lp = to_log_polar(clean_img_mag, n_r=n_r, n_theta=n_theta, f_min=f_min, f_max=f_max)
 
-        with torch.no_grad():
-            eps = 1e-6 * torch.abs(moire_fft_img).mean()
-            ideal_mask = (torch.abs(fft_clean_img) / (torch.abs(moire_fft_img) + eps)).clamp(0.0, 1.0)
-            ideal_mask = ideal_mask.mean(dim=1, keepdim=True)
-            ideal_mask = ideal_mask * (1 - dc_protect) + dc_protect
+    with torch.no_grad():
+        eps = 1e-6 * torch.abs(moire_fft_img).mean()
+        ideal_mask = (torch.abs(fft_clean_img) / (torch.abs(moire_fft_img) + eps)).clamp(0.0, 1.0)
+        ideal_mask = ideal_mask.mean(dim=1, keepdim=True)
+        ideal_mask = ideal_mask * (1 - dc_protect) + dc_protect
 
-        loss = mirage_loss_function(
-            moire_fft_img, fft_img_updated, fft_clean_img, moire_lp, clean_img_lp,
-            (heatmap, params), attentuation_mask, ideal_mask, (B, T), is_video=is_video, dc_protect=dc_protect
-        )
+    loss = mirage_loss_function(
+        fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, depth_map),
+        attentuation_mask, ideal_mask, (B, T), is_video=is_video, dc_protect=dc_protect
+    )
 
-        log_sr_raw = gathered_params[:, 0, :]
-        log_st_raw = gathered_params[:, 1, :]
-        sr = log_sr_raw.exp()
-        st = log_st_raw.exp()
-        excess_sr = (sr - sigma_max).clamp(min=0) + (sigma_min - sr).clamp(min=0)
-        excess_st = (st - sigma_max).clamp(min=0) + (sigma_min - st).clamp(min=0)
-        param_reg_loss = (excess_sr**2 + excess_st**2).mean()
-        loss = loss + (0.01 * param_reg_loss)
-
+    # compute mean and std
+    std = attentuation_mask.detach().abs().std().item()
+    moire_zone = (1.0 - ideal_mask).detach()
+    mean = (attentuation_mask.detach() * moire_zone).sum().item() / (moire_zone.sum().item() + 1e-8)
+    
     return MirageReturn(clean_img=img_updated, loss=loss, mask_mean=mean, mask_std=std)
 
 def download_imagenet(dest_dir="./data"):
@@ -359,7 +382,7 @@ def train(is_video = False):
             with torch.no_grad():
                 noisy_img = extract_apply_moire(clean_img, noisy_img, device)
 
-            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
+            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, is_video=is_video)
             loss = output.loss
 
             loss /= accum_grad
@@ -395,7 +418,7 @@ def train(is_video = False):
                 clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
                 noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
 
-                output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, call_loss=True, is_video=is_video)
+                output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, is_video=is_video)
                 cleaned_img = output.clean_img
 
                 val_loss += F.l1_loss(cleaned_img.real, clean_img.squeeze(1).to(device=device, dtype=dtype)).item()

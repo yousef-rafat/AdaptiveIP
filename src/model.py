@@ -1,6 +1,20 @@
 import torch
 import torch.nn as nn
 
+class RefinementCNN(nn.Module):
+    def __init__(self):
+        super().__init__()
+        # input is 1 channel (FFT magnitude), output is 2 channels (dx, dy)
+        self.conv = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(16, 2, kernel_size=3, padding=1) # outputs dx, dy
+        )
+        
+    def forward(self, patches):
+        # patches shape: (BT * K, 1, 7, 7)
+        return self.conv(patches)
+
 class DilatedResBlock(nn.Module):
     def __init__(self, ch, dilation=1, groups=8, dropout=0.1):
         super().__init__()
@@ -45,8 +59,9 @@ class SpectralAttenuationNet(nn.Module):
             layers.append(DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]))
         self.body = nn.Sequential(*layers)
         
-        self.out_conv = nn.Conv2d(base_ch, 6, kernel_size=3, padding=1)
-        
+        self.out_conv = nn.Conv2d(base_ch, 2, kernel_size=3, padding=1)
+        self.refine_cnn = RefinementCNN()
+
         self._init_weights()
     
     def _init_weights(self):
@@ -62,14 +77,7 @@ class SpectralAttenuationNet(nn.Module):
         with torch.no_grad():
             nn.init.zeros_(self.out_conv.weight)
             self.out_conv.bias[0] = 0.0  
-            self.out_conv.bias[1] = 0.0  
-            self.out_conv.bias[2] = 0.0  
-            
-            # log_st, log_sr -> start at 2.0 (exp(2.0) = 7.38 pixel wide blob)
-            self.out_conv.bias[3] = 2.0  
-            self.out_conv.bias[4] = 2.0  
-
-            self.out_conv.bias[5] = 0.0  
+            self.out_conv.bias[1] = 0.0
     
     def count_parameters(self):
         return sum(param.numel() for param in self.parameters())
@@ -78,7 +86,4 @@ class SpectralAttenuationNet(nn.Module):
         x = self.stem(x)
         x = self.body(x)
         out = self.out_conv(x)
-        heatmap = torch.sigmoid(out[:, 0:1])
-        offsets = out[:, 1:3]
-        params = out[:, 3:6]
-        return heatmap, offsets, params
+        return torch.sigmoid(out[:, 0:1]), out[:, 1:2]
