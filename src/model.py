@@ -4,15 +4,15 @@ import torch.nn as nn
 class RefinementCNN(nn.Module):
     def __init__(self):
         super().__init__()
-        # input is 1 channel (FFT magnitude), output is 2 channels (dx, dy)
         self.conv = nn.Sequential(
-            nn.Conv2d(1, 16, kernel_size=3, padding=1),
+            nn.Conv2d(1, 32, kernel_size=3, padding=1),
             nn.GELU(),
-            nn.Conv2d(16, 2, kernel_size=3, padding=1) # outputs dx, dy
+            nn.Conv2d(32, 16, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(16, 1, kernel_size=1)
         )
         
     def forward(self, patches):
-        # patches shape: (BT * K, 1, 7, 7)
         return self.conv(patches)
 
 class DilatedResBlock(nn.Module):
