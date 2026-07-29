@@ -227,7 +227,7 @@ def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
 
     loss = mirage_loss_function(
         moire_lp, clean_img_lp, (heatmap, depth_map), attentuation_mask,
-        ideal_mask, img_updated, clean_batch, (B, T), is_video=is_video,
+        ideal_mask, (B, T), img_updated, clean_batch, is_video=is_video,
     )
 
     # compute mean and std
