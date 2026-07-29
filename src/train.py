@@ -25,13 +25,15 @@ class MirageReturn:
     loss: torch.Tensor = None
 
 def soft_dice_loss(pred_mask, target_mask, smooth=1e-6):
+    pred_mask = 1.0 - pred_mask
+    target_mask = 1.0 - target_mask
     intersection = (pred_mask * target_mask).sum(dim=(-2, -1))
     union = pred_mask.sum(dim=(-2, -1)) + target_mask.sum(dim=(-2, -1))
     dice_score = (2.0 * intersection + smooth) / (union + smooth)
     return 1.0 - dice_score.mean()
 
 def mirage_loss_function(moire_lp, clean_img_lp, raw_model_out, attentuation_mask,
-                         ideal_mask, image_shape, alpha_temporal=0.01, is_video=False):
+                         ideal_mask, image_shape, img_updated, clean_batch, alpha_temporal=0.01, is_video=False):
     heatmap, _ = raw_model_out
     B, T = image_shape
 
@@ -44,9 +46,9 @@ def mirage_loss_function(moire_lp, clean_img_lp, raw_model_out, attentuation_mas
 
     heatmap_loss = F.l1_loss(heatmap, target_heatmap)
     mask_loss = soft_dice_loss(attentuation_mask, ideal_mask)
-    pixel_loss = torch.sqrt((moire_lp - clean_img_lp) ** 2 + 1e-6).mean() # charbonnier loss
+    pixel_loss = torch.sqrt((img_updated - clean_batch) ** 2 + 1e-6).mean() # charbonnier loss
 
-    loss = 2.0 * heatmap_loss + mask_loss + pixel_loss
+    loss = 2.0 * heatmap_loss + mask_loss + (pixel_loss * 10.0)
 
     loss_temp = 0.0
     if is_video:
@@ -72,10 +74,13 @@ def refine_in_cartesian(fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7):
     BT, K = coarse_x.shape
     H, W = fft_mag.shape[-2:]
     device = fft_mag.device
+
+    pixel_x = (coarse_x + (W / 2.0)).clamp(0, W - 1)
+    pixel_y = (coarse_y + (H / 2.0)).clamp(0, H - 1)
     
     # normalize to [-1, 1] for grid_sample (from [0, W-1] and [0, H-1])
-    norm_x = (2.0 * coarse_x / (W - 1)) - 1.0
-    norm_y = (2.0 * coarse_y / (H - 1)) - 1.0
+    norm_x = (2.0 * pixel_x / (W - 1)) - 1.0
+    norm_y = (2.0 * pixel_y / (H - 1)) - 1.0
     
     # create sampling grid
     half = window_size // 2
@@ -103,8 +108,8 @@ def refine_in_cartesian(fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7):
     refined_offset_y = (probs[:, :, 1, :, :] * coord).sum(dim=(-2, -1)) # (BT, K)
     
     # convert back to absolute pixel coordinates
-    refined_x = coarse_x + refined_offset_x * half
-    refined_y = coarse_y + refined_offset_y * half
+    refined_x = pixel_x + refined_offset_x * half
+    refined_y = pixel_y + refined_offset_y * half
     
     return refined_x, refined_y
 
@@ -182,7 +187,7 @@ def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
     coarse_y = base_r * torch.sin(base_theta.squeeze(1))
     
     # refine the coarse (x, y) locations in cartesian space
-    refined_x, refined_y = refine_in_cartesian(moire_fft_mag, coarse_x, coarse_y, model.refine_cnn, window_size=7)
+    refined_x, refined_y = refine_in_cartesian(moire_fft_mag, coarse_x, coarse_y, model.module.refine_cnn, window_size=7)
     
     returned_mask = render_notch_filter(refined_x, refined_y, gathered_depth, (H, W), device, sigma=1.5)
 
@@ -221,7 +226,8 @@ def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
         ideal_mask = ideal_mask * (1 - dc_protect) + dc_protect
 
     loss = mirage_loss_function(
-        moire_lp, clean_img_lp, (heatmap, depth_map), attentuation_mask, ideal_mask, (B, T), is_video=is_video,
+        moire_lp, clean_img_lp, (heatmap, depth_map), attentuation_mask,
+        ideal_mask, img_updated, clean_batch, (B, T), is_video=is_video,
     )
 
     # compute mean and std
