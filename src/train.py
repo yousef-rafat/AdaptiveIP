@@ -44,7 +44,7 @@ def mirage_loss_function(moire_lp, clean_img_lp, raw_model_out, attentuation_mas
 
     heatmap_loss = F.l1_loss(heatmap, target_heatmap)
     mask_loss = soft_dice_loss(attentuation_mask, ideal_mask)
-    pixel_loss = F.l1_loss(moire_lp, clean_img_lp)
+    pixel_loss = torch.sqrt((moire_lp - clean_img_lp) ** 2 + 1e-6).mean() # charbonnier loss
 
     loss = 2.0 * heatmap_loss + mask_loss + pixel_loss
 
