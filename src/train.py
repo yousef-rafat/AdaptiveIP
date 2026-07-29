@@ -30,9 +30,8 @@ def soft_dice_loss(pred_mask, target_mask, smooth=1e-6):
     dice_score = (2.0 * intersection + smooth) / (union + smooth)
     return 1.0 - dice_score.mean()
 
-def mirage_loss_function(fft_img_updated, clean_fft, moire_lp, clean_img_lp,
-                         raw_model_out, attentuation_mask, ideal_mask, image_shape, dc_protect,
-                         alpha_temporal=0.01, is_video=False):
+def mirage_loss_function(moire_lp, clean_img_lp, raw_model_out, attentuation_mask,
+                         ideal_mask, image_shape, alpha_temporal=0.01, is_video=False):
     heatmap, _ = raw_model_out
     B, T = image_shape
 
@@ -44,13 +43,10 @@ def mirage_loss_function(fft_img_updated, clean_fft, moire_lp, clean_img_lp,
         target_heatmap = target_heatmap / (target_heatmap.amax(dim=(-2, -1), keepdim=True) + 1e-8)
 
     heatmap_loss = F.l1_loss(heatmap, target_heatmap)
-
     mask_loss = soft_dice_loss(attentuation_mask, ideal_mask)
+    pixel_loss = F.l1_loss(moire_lp, clean_img_lp)
 
-    fft_log_diff = torch.log1p(torch.abs(fft_img_updated)) - torch.log1p(torch.abs(clean_fft))
-    fft_loss = (torch.abs(fft_log_diff) * (1 - dc_protect)).mean()
-
-    loss = 2.0 * heatmap_loss + mask_loss + fft_loss
+    loss = 2.0 * heatmap_loss + mask_loss + pixel_loss
 
     loss_temp = 0.0
     if is_video:
@@ -225,8 +221,7 @@ def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
         ideal_mask = ideal_mask * (1 - dc_protect) + dc_protect
 
     loss = mirage_loss_function(
-        fft_img_updated, fft_clean_img, moire_lp, clean_img_lp, (heatmap, depth_map),
-        attentuation_mask, ideal_mask, (B, T), is_video=is_video, dc_protect=dc_protect
+        moire_lp, clean_img_lp, (heatmap, depth_map), attentuation_mask, ideal_mask, (B, T), is_video=is_video,
     )
 
     # compute mean and std
