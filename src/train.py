@@ -12,9 +12,9 @@ import torch.distributed as dist
 from dataclasses import dataclass
 import torch.utils.checkpoint as cp
 from dataset_synth import MirageDataset
-from model import SpectralAttenuationNet
 from fourier import extract_apply_moire
 from safetensors.torch import save_file, load_file
+from model import SpectralAttenuationNet, RefinementCNN
 from fourier import fft2, ifft2, to_log_polar, render_notch_filter
 
 @dataclass
@@ -93,7 +93,7 @@ def refine_in_cartesian(fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7):
     sample_y = norm_y.view(BT, K, 1, 1) + grid_y.view(1, 1, window_size, window_size) * scale_y
     
     grid = torch.stack([sample_x, sample_y], dim=-1).view(BT * K, window_size, window_size, 2)
-    fft_mag_exp = fft_mag.expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
+    fft_mag_exp = fft_mag.mean(dim=1, keepdim=True).expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
     
     # sample the patches (differentiable)
     patches = F.grid_sample(fft_mag_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
@@ -103,9 +103,9 @@ def refine_in_cartesian(fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7):
     
     # apply soft-argmax to get sub-pixel offsets
     probs = F.softmax(refine_out.view(BT, K, 2, -1), dim=-1).view(BT, K, 2, window_size, window_size)
-    coord = torch.linspace(-1, 1, window_size, device=device).view(1, 1, 1, 1, window_size)
+    coord = torch.linspace(-1, 1, window_size, device=device).view(1, 1, window_size, 1)
     refined_offset_x = (probs[:, :, 0, :, :] * coord).sum(dim=(-2, -1)) # (BT, K)
-    refined_offset_y = (probs[:, :, 1, :, :] * coord).sum(dim=(-2, -1)) # (BT, K)
+    refined_offset_y = (probs[:, :, 1, :, :] * coord).sum(dim=(-2, -1))
     
     # convert back to absolute pixel coordinates
     refined_x = pixel_x + refined_offset_x * half
@@ -113,7 +113,7 @@ def refine_in_cartesian(fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7):
     
     return refined_x, refined_y
 
-def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
+def forward_pass(moire_batch, clean_batch, model, refine_cnn, device, is_video=False):
 
     n_r = 128
     n_theta = 128
@@ -187,7 +187,7 @@ def forward_pass(moire_batch, clean_batch, model, device, is_video=False):
     coarse_y = base_r * torch.sin(base_theta.squeeze(1))
     
     # refine the coarse (x, y) locations in cartesian space
-    refined_x, refined_y = refine_in_cartesian(moire_fft_mag, coarse_x, coarse_y, model.module.refine_cnn, window_size=7)
+    refined_x, refined_y = refine_in_cartesian(moire_fft_mag, coarse_x, coarse_y, refine_cnn, window_size=7)
     
     returned_mask = render_notch_filter(refined_x, refined_y, gathered_depth, (H, W), device, sigma=1.5)
 
@@ -312,21 +312,26 @@ def train(is_video = False):
     dtype = torch.float32
     model.to(device).to(dtype)
 
-
     ckpt_path = os.path.join("..", "model", "mirage.safetensors")
     if os.path.exists(ckpt_path):
         ckpt = load_file(ckpt_path)
         model.load_state_dict(ckpt)
         print("ckpt loaded")
 
-    model = torch.nn.parallel.DistributedDataParallel(
-        model,
-        output_device=local_rank,
-        device_ids=[local_rank],
-        find_unused_parameters=False,
-        bucket_cap_mb=100,
-        static_graph=False
-    )
+    def return_ddp_model(model):
+        return torch.nn.parallel.DistributedDataParallel(
+            model,
+            output_device=local_rank,
+            device_ids=[local_rank],
+            find_unused_parameters=False,
+            bucket_cap_mb=100,
+            static_graph=False
+        )
+
+
+    model = return_ddp_model(model)
+    refine_cnn = RefinementCNN().to(device)
+    refine_cnn = return_ddp_model(refine_cnn)
 
     dataset = MirageDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
     val_dataset = MirageDataset(val_path, size=1024, is_video=is_video, ram_cache_gigs=0.0, world_size=world_size, local_rank=local_rank, agument=False)
@@ -383,7 +388,7 @@ def train(is_video = False):
             with torch.no_grad():
                 noisy_img = extract_apply_moire(clean_img, noisy_img, device)
 
-            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, is_video=is_video)
+            output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, refine_cnn, device, is_video=is_video)
             loss = output.loss
 
             loss /= accum_grad
@@ -410,6 +415,7 @@ def train(is_video = False):
 
         val_loss = 0
         model.eval()
+        refine_cnn.eval()
         with torch.no_grad():
             for i, (clean_img, noisy_img) in enumerate(val_dataset):
 
@@ -419,7 +425,7 @@ def train(is_video = False):
                 clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
                 noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
 
-                output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, device, is_video=is_video)
+                output = forward_pass(noisy_img.to(dtype), clean_img.to(dtype), model, refine_cnn, device, is_video=is_video)
                 cleaned_img = output.clean_img
 
                 val_loss += F.l1_loss(cleaned_img.real, clean_img.squeeze(1).to(device=device, dtype=dtype)).item()
@@ -435,6 +441,7 @@ def train(is_video = False):
                 print(f"Val Loss: {val_loss_w}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
             noop_calc_done = True
         model.train()
+        refine_cnn.train()
 
         # early stop
         if best_val_loss is None or val_loss_w < best_val_loss:

@@ -60,7 +60,6 @@ class SpectralAttenuationNet(nn.Module):
         self.body = nn.Sequential(*layers)
         
         self.out_conv = nn.Conv2d(base_ch, 2, kernel_size=3, padding=1)
-        self.refine_cnn = RefinementCNN()
 
         self._init_weights()
     

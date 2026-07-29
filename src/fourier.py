@@ -1,8 +1,7 @@
 import torch
-import triton
 import numpy as np
-import triton.language as tl
 import torch.nn.functional as F
+import torch.utils.checkpoint as cp
 from farneback_flow import get_farneback
 from anisotropic_interpolation import anisotropic_ewa_triton
 
@@ -132,27 +131,31 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
         return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
 
 # model predicts a notch filter to remove the moire (fixed sigma for guassian)
-@torch.compile(fullgraph=True, mode="default")
-def render_notch_filter(refined_x, refined_y, depth, image_shape, device, sigma=2.5):
+def render_notch_filter(refined_x, refined_y, depth, image_shape, device, sigma=1.5):
     H, W = image_shape
     BT, K = refined_x.shape
     
-    v, u = torch.meshgrid(
-        torch.arange(H, device=device, dtype=torch.float32) - H/2,
-        torch.arange(W, device=device, dtype=torch.float32) - W/2,
-        indexing="ij"
-    )
+    v_vals = torch.arange(H, device=device, dtype=torch.float32) - H / 2.0
+    u_vals = torch.arange(W, device=device, dtype=torch.float32) - W / 2.0
     
-    mask = torch.ones(BT, 1, H, W, device=device)
-    for k in range(K):
-        cx, cy = refined_x[:, k], refined_y[:, k]
-        d = torch.sigmoid(depth[:, k]).clamp(0.1, 1.0)
-        
-        # Symmetric pair (for real-image conjugate symmetry)
-        dist2_pos = (u[None,] - cx[:, None, None])**2 + (v[None,] - cy[:, None, None])**2
-        dist2_neg = (u[None,] + cx[:, None, None])**2 + (v[None,] + cy[:, None, None])**2
+    v_exp = v_vals.view(H, 1)
+    u_exp = u_vals.view(1, W)
+    
+    mask = torch.ones(BT, H, W, device=device)
+    
+    # step function to apply the notch filter for each predicted (x, y) location
+    def step(mask_k, cx, cy, d):
+        dist2_pos = (u_exp - cx)**2 + (v_exp - cy)**2
+        dist2_neg = (u_exp + cx)**2 + (v_exp + cy)**2
         
         g = torch.exp(-0.5 * dist2_pos / sigma**2) + torch.exp(-0.5 * dist2_neg / sigma**2)
-        mask = mask * (1.0 - d[:, None, None] * g).clamp(0.0, 1.0)
+        return mask_k * (1.0 - d * g).clamp(0.0, 1.0)
     
-    return mask
+    for k in range(K):
+        cx = refined_x[:, k].view(BT, 1, 1)
+        cy = refined_y[:, k].view(BT, 1, 1)
+        d = torch.sigmoid(depth[:, k]).view(BT, 1, 1).clamp(0.1, 1.0)
+        
+        mask = cp.checkpoint(step, mask, cx, cy, d, use_reentrant=False)
+    
+    return mask.unsqueeze(1)
