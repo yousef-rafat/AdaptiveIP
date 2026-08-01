@@ -128,7 +128,7 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
         noise = moire_warped - gt
         noise = noise - noise.mean()
 
-        return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W)
+        return torch.clip(gt + noise, 0, 1).view(B, T, C, H, W), noise.view(B, T, C, H, W)
 
 # model predicts a notch filter to remove the moire (fixed sigma for guassian)
 def render_notch_filter(refined_x, refined_y, depth, image_shape, device, sigma=3.0):

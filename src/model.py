@@ -1,19 +1,4 @@
-import torch
 import torch.nn as nn
-
-class RefinementCNN(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(32, 16, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(16, 1, kernel_size=1)
-        )
-        
-    def forward(self, patches):
-        return self.conv(patches)
 
 class DilatedResBlock(nn.Module):
     def __init__(self, ch, dilation=1, groups=8, dropout=0.1):
@@ -43,10 +28,10 @@ class DilatedResBlock(nn.Module):
         
         return self.act2(x + res)
 
-class SpectralAttenuationNet(nn.Module):
-    def __init__(self, in_ch=3, base_ch=80, num_layers=9):
+class Stage1Net(nn.Module):
+    """Heavy network for global Log-Polar context."""
+    def __init__(self, in_ch=3, base_ch=80, num_layers=9, grid_size=8):
         super().__init__()
-        
         self.stem = nn.Sequential(
             nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
             nn.GroupNorm(8, base_ch),
@@ -59,30 +44,50 @@ class SpectralAttenuationNet(nn.Module):
             layers.append(DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]))
         self.body = nn.Sequential(*layers)
         
-        self.out_conv = nn.Conv2d(base_ch, 2, kernel_size=3, padding=1)
-
-        self._init_weights()
-    
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-            elif isinstance(m, nn.GroupNorm):
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
-
-        with torch.no_grad():
-            nn.init.zeros_(self.out_conv.weight)
-            self.out_conv.bias[0] = 0.0  
-            self.out_conv.bias[1] = 0.0
-    
-    def count_parameters(self):
-        return sum(param.numel() for param in self.parameters())
+        self.gap = nn.AdaptiveAvgPool2d(1)
+        self.head = nn.Linear(base_ch, grid_size * grid_size)
 
     def forward(self, x):
         x = self.stem(x)
         x = self.body(x)
-        out = self.out_conv(x)
-        return torch.sigmoid(out[:, 0:1]), out[:, 1:2]
+        x = self.gap(x).flatten(1) # Global Average Pool
+        logits = self.head(x)
+        return logits.view(-1, self.grid_size, self.grid_size) # (B, 8, 8)
+
+class Stage2Net(nn.Module):
+    """Lightweight network for local Cartesian patch refinement."""
+    def __init__(self, in_ch=1, base_ch=32):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
+            nn.GroupNorm(4, base_ch),
+            nn.GELU(),
+            DilatedResBlock(base_ch, dilation=1),
+            DilatedResBlock(base_ch, dilation=2),
+            nn.Conv2d(base_ch, 1, kernel_size=1) # Outputs raw logits for heatmap
+        )
+
+    def forward(self, x):
+        return self.net(x) # (B*K, 1, patch_size, patch_size)
+
+class MirageNet(nn.Module):
+    def __init__(self, in_ch=3, grid_size=8):
+        super().__init__()
+        # log-polar map
+        self.stage1 = Stage1Net(in_ch=in_ch, base_ch=80, num_layers=9, grid_size=grid_size)
+        
+        # cartesian fft map
+        self.stage2 = Stage2Net(in_ch=1, base_ch=32)
+
+    def count_parameters(self):
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+    def forward(self, moire_lp, patches):
+        """
+        moire_lp: (B, 3, 128, 128)
+        patches: (B*K, 1, patch_size, patch_size)
+        """
+        stage1_logits = self.stage1(moire_lp)
+        stage2_logits = self.stage2(patches)
+        
+        return stage1_logits, stage2_logits
