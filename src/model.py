@@ -29,46 +29,48 @@ class DilatedResBlock(nn.Module):
         return self.act2(x + res)
 
 class Stage1Net(nn.Module):
-    """Heavy network for global Log-Polar context."""
-    def __init__(self, in_ch=3, base_ch=80, num_layers=9, grid_size=8):
+    """Heavy network for global Log-Polar context (~880K params)."""
+    def __init__(self, in_ch=3, base_ch=64, num_layers=8, grid_size=8):
         super().__init__()
+        self.grid_size = grid_size
         self.stem = nn.Sequential(
             nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
             nn.GroupNorm(8, base_ch),
             nn.GELU()
         )
         
-        dilations = [1, 2, 4, 8, 16, 1, 2, 4, 8]
-        layers = []
-        for i in range(num_layers):
-            layers.append(DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]))
+        dilations = [1, 2, 4, 8, 16, 1, 2, 4]
+        layers = [DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]) for i in range(num_layers)]
         self.body = nn.Sequential(*layers)
         
-        self.gap = nn.AdaptiveAvgPool2d(1)
-        self.head = nn.Linear(base_ch, grid_size * grid_size)
+        self.bottleneck = nn.Conv2d(base_ch, 16, kernel_size=1)
+        self.downsample = nn.AdaptiveAvgPool2d((16, 16))
+        self.head = nn.Linear(16 * 16 * 16, grid_size * grid_size)
 
     def forward(self, x):
         x = self.stem(x)
         x = self.body(x)
-        x = self.gap(x).flatten(1) # Global Average Pool
+        x = self.bottleneck(x)
+        x = self.downsample(x)
+        x = x.flatten(1)
         logits = self.head(x)
-        return logits.view(-1, self.grid_size, self.grid_size) # (B, 8, 8)
+        return logits.view(-1, self.grid_size, self.grid_size)
 
 class Stage2Net(nn.Module):
-    """Lightweight network for local Cartesian patch refinement."""
-    def __init__(self, in_ch=1, base_ch=32):
+    """Lightweight network for local Cartesian patch refinement (~110K params)."""
+    def __init__(self, in_ch=1, base_ch=48):
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
-            nn.GroupNorm(4, base_ch),
+            nn.GroupNorm(8, base_ch),
             nn.GELU(),
             DilatedResBlock(base_ch, dilation=1),
-            DilatedResBlock(base_ch, dilation=2),
-            nn.Conv2d(base_ch, 1, kernel_size=1) # Outputs raw logits for heatmap
+            DilatedResBlock(base_ch, dilation=1),
+            nn.Conv2d(base_ch, 1, kernel_size=1)
         )
 
     def forward(self, x):
-        return self.net(x) # (B*K, 1, patch_size, patch_size)
+        return self.net(x)
 
 class MirageNet(nn.Module):
     def __init__(self, in_ch=3, grid_size=8):
