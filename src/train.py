@@ -27,9 +27,9 @@ def stage1_loss(pred, target, pos_weight: int = 10.0):
     pos_weight = torch.tensor([pos_weight], device=pred.device)
     return torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)(pred, target)
 
-def stage2_loss(pred_logits, target_guassians):
+def stage2_loss(pred_logits, target_gaussians):
     pred = torch.sigmoid(pred_logits)
-    return soft_dice_loss(pred, target_guassians)
+    return soft_dice_loss(pred, target_gaussians)
 
 def get_stage1_targets(true_x, true_y):
     """
@@ -118,7 +118,7 @@ def get_dc_mask(H, W, device):
     return _cache[cache_key]
 
 # TODO: video
-def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss=True, is_video=False):
+def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss=True, epoch=0, is_video=False):
     f_min, f_max = 0.01, 0.707
     GLOBAL_MIN = -10.5
     GLOBAL_MAX = 40.0
@@ -147,6 +147,7 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     del mag_from_moire
 
     moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
+    del spectral_residual_mag
 
     # stage 1
     def to_log_polar_and_model(moire_fft_mag):
@@ -238,11 +239,13 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     
     grid = torch.stack([sample_x, sample_y], dim=-1).view(BT * K, PATCH_SIZE, PATCH_SIZE, 2)
     fft_mag_exp = moire_fft_mag.mean(dim=1, keepdim=True).expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
+
+    del moire_fft_mag
     
     patches = F.grid_sample(fft_mag_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
 
     # stage 2 forward & loss
-    stage2_logits = model.stage2(patches)
+    stage2_logits = cp.checkpoint(model.stage2, patches, use_reentrant=False)
 
     if call_loss:
         # compute the local coordinates of the true spikes within the patches
@@ -251,15 +254,14 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         local_true_x = local_true_x.clamp(0, PATCH_SIZE - 1)
         local_true_y = local_true_y.clamp(0, PATCH_SIZE - 1)
         
-        # generate Gaussians for true spikes
+        # generate Gaussians for true spikes. Shape: (BT * K_pos, 1, P, P)
         target_gaussian_pos = get_stage2_targets(local_true_x, local_true_y, PATCH_SIZE, SIGMA, device)
         
-        # generate all-zeros for hard negatives
-        target_gaussian_neg = torch.zeros(BT, K_neg, PATCH_SIZE, PATCH_SIZE, device=device)
+        # generate all-zeros for hard negatives. Shape: (BT * K_neg, 1, P, P)
+        target_gaussian_neg = torch.zeros(BT * K_neg, 1, PATCH_SIZE, PATCH_SIZE, device=device)
         
-        # combine them
-        target_gaussian = torch.cat([target_gaussian_pos, target_gaussian_neg], dim=1)
-        target_gaussian = target_gaussian.view(BT * K, 1, PATCH_SIZE, PATCH_SIZE)
+        # combine them on dim=0. Final shape: (BT * K, 1, P, P)
+        target_gaussian = torch.cat([target_gaussian_pos, target_gaussian_neg], dim=0)
         
         loss2 = stage2_loss(stage2_logits, target_gaussian)
     else:
@@ -283,8 +285,12 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     refined_y = refined_y - (H / 2.0)
 
     confidence = stage2_probs.amax(dim=(-2, -1))
-    if call_loss:
-        depth = confidence
+    if call_loss and epoch < 3:
+        # force depth=1.0 during warmup so Stage 2 learns to 
+        # localize without loss3 interfering and suppressing it.
+        depth = torch.ones_like(confidence)
+    elif call_loss:
+        depth = confidence # Soft: let loss3 shape it after warmup
     else:
         depth = torch.where(confidence > 0.5, confidence, torch.zeros_like(confidence))
     returned_mask = render_notch_filter(refined_x, refined_y, depth, (H, W), device, sigma=SIGMA)
@@ -311,16 +317,33 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     std = attentuation_mask.detach().abs().std().item()
     mean = attentuation_mask.detach().mean().item()
     other_loss = (None, None, None)
+    del attentuation_mask, fft_img_updated, moire_fft_img
 
     if call_loss:
         if torch.is_complex(img_updated):
             img_updated = img_updated.real
 
-        ssim_args = {"kernel_size": ksize, "sigma": SIGMA, "channels": C, "device": device}
-        loss3 = ssim(moire_batch, clean_batch, **ssim_args) - ssim(img_updated, clean_batch, **ssim_args)
-        loss3_weight = 0.05
+        # to avoid suppression, we only allow loss3 after the third epoch 3
+        if epoch < 3:
+            loss3_weight = 0.0
+        else:
+            loss3_weight = min(1.0, (epoch - 2) * 0.5) # Ramp 0.5 -> 1.0
+            
+        if loss3_weight > 0.0:
+            img_updated_clamped = torch.clamp(img_updated, 0.0, 1.0)
+            
+            ssim_args = {"kernel_size": ksize, "sigma": SIGMA, "channels": C, "device": device}
+            def run_ssim(img1, img2):
+                return ssim(img1, img2, **ssim_args)
+    
+            ssim_noisy = cp.checkpoint(run_ssim, moire_batch, clean_batch, use_reentrant=False)
+            ssim_cleaned = cp.checkpoint(run_ssim, img_updated_clamped, clean_batch, use_reentrant=False)
+    
+            loss3 = ssim_noisy - ssim_cleaned
+        else:
+            loss3 = torch.tensor(0.0, device=device)
 
-        total_loss = loss1 + loss2 + loss3_weight * loss3
+        total_loss = loss1 + loss2 + (loss3 * loss3_weight)
         other_loss = (loss3.item(), loss1.item(), loss2.item())
 
     return MirageReturn(clean_img=img_updated, loss=total_loss, mask_mean=mean, mask_std=std, other_loss=other_loss)
@@ -497,6 +520,9 @@ def train(is_video = False):
 
         if local_rank == 0:
             print(f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f} | Smoothed STD: {smoothed_std:.5f}", flush=True)
+            loss3_val, loss1_val, loss2_val = output.other_loss
+            with torch.no_grad():
+                print(f"raw: loss1={loss1_val:.5f} loss2={loss2_val:.5f} loss3={loss3_val:.5f}", flush=True)
 
         scheduler.step()
 
@@ -525,6 +551,8 @@ def train(is_video = False):
             val_loss_w = val_loss / num_of_vals
             if local_rank == 0:
                 print(f"Val Loss: {val_loss_w}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
+                loss3_val, loss1_val, loss2_val = output.other_loss
+                print(f"raw: loss1={loss1_val:.5f} loss2={loss2_val:.5f} loss3={loss3_val:.5f}", flush=True)
             noop_calc_done = True
         model.train()
 

@@ -38,7 +38,7 @@ class Stage1Net(nn.Module):
             nn.GroupNorm(8, base_ch),
             nn.GELU()
         )
-        
+
         dilations = [1, 2, 4, 8, 16, 1, 2, 4]
         layers = [DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]) for i in range(num_layers)]
         self.body = nn.Sequential(*layers)
@@ -80,6 +80,12 @@ class MirageNet(nn.Module):
         
         # cartesian fft map
         self.stage2 = Stage2Net(in_ch=1, base_ch=32)
+
+        nn.init.zeros_(self.stage1.head.weight)
+        nn.init.zeros_(self.stage1.head.bias)
+        
+        nn.init.zeros_(self.stage2.net[-1].weight)
+        nn.init.zeros_(self.stage2.net[-1].bias)
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
