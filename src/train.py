@@ -551,8 +551,6 @@ def train(is_video = False):
             val_loss_w = val_loss / num_of_vals
             if local_rank == 0:
                 print(f"Val Loss: {val_loss_w}, No-op Loss: {noop_val_loss / num_of_vals}", flush=True)
-                loss3_val, loss1_val, loss2_val = output.other_loss
-                print(f"raw: loss1={loss1_val:.5f} loss2={loss2_val:.5f} loss3={loss3_val:.5f}", flush=True)
             noop_calc_done = True
         model.train()
 
