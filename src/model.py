@@ -43,18 +43,13 @@ class Stage1Net(nn.Module):
         layers = [DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]) for i in range(num_layers)]
         self.body = nn.Sequential(*layers)
         
-        self.bottleneck = nn.Conv2d(base_ch, 16, kernel_size=1)
-        self.downsample = nn.AdaptiveAvgPool2d((16, 16))
-        self.head = nn.Linear(16 * 16 * 16, grid_size * grid_size)
+        self.head = nn.Conv2d(base_ch, 1, kernel_size=1)
 
     def forward(self, x):
         x = self.stem(x)
         x = self.body(x)
-        x = self.bottleneck(x)
-        x = self.downsample(x)
-        x = x.flatten(1)
-        logits = self.head(x)
-        return logits.view(-1, self.grid_size, self.grid_size)
+        x = self.head(x)
+        return x
 
 class Stage2Net(nn.Module):
     """Lightweight network for local Cartesian patch refinement (~110K params)."""
