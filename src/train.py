@@ -14,9 +14,8 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 import torch.utils.checkpoint as cp
 from dataset_synth import MirageDataset
-from fourier import extract_apply_moire
 from safetensors.torch import save_file, load_file
-from fourier import fft2, ifft2, to_log_polar, render_notch_filter
+from fourier import fft2, ifft2, extract_apply_moire, render_notch_filter
 
 FFT_SIZE = 1024
 GRID_SIZE = 8
@@ -126,7 +125,6 @@ def get_dc_mask(H, W, device):
 
 # TODO: video
 def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss=True, epoch=0, is_video=False):
-    f_min, f_max = 0.01, 0.707
     GLOBAL_MIN = -10.5
     GLOBAL_MAX = 40.0
 
@@ -159,13 +157,15 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
     del spectral_residual_mag
 
-    # stage 1
-    def to_log_polar_and_model(moire_fft_mag):
-        moire_lp = to_log_polar(moire_fft_mag, n_r=128, n_theta=128, f_min=f_min, f_max=f_max)
-        stage1_logits = model.stage1(moire_lp)
+    # stage 1 with cartesian downsample
+    def to_cartesian_downsample_and_model(moire_fft_mag):
+        # Downsample to 16x16. This gives a 2x2 pixel area per 8x8 block.
+        # It perfectly preserves block-level energy distribution and is lightning fast.
+        stage1_input = F.adaptive_avg_pool2d(moire_fft_mag, (16, 16))
+        stage1_logits = model.stage1(stage1_input)
         return stage1_logits
 
-    stage1_logits = cp.checkpoint(to_log_polar_and_model, moire_fft_mag, use_reentrant=False)
+    stage1_logits = cp.checkpoint(to_cartesian_downsample_and_model, moire_fft_mag, use_reentrant=False)
 
     # get the top K predicted moire locations from stage 1
     if call_loss:

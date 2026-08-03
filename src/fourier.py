@@ -25,47 +25,6 @@ def ifft2(img):
     f = torch.fft.ifft2(f, dim = (-2, -1))
     return f.real
 
-
-_local_fourier_cache = {}
-def get_log_polar_grid(H, W, f_min, f_max, n_r, n_theta, device):
-    """
-        Create Polar Coords -> Convert Them to Cartesian -> Normalize Them -> Grid Sample
-    """
-    cache_key = (H, W, f_min, f_max, n_r, n_theta, str(device))
-    if cache_key not in _local_fourier_cache:
-        min_dim = min(H, W) # should be a square image anyway
-
-        # get the log polar coords
-        log_r = torch.linspace(np.log(f_min), np.log(f_max), n_r, device=device)
-        # to avoid 0, 2pi representing the same angle (reduantant)
-        theta = torch.linspace(0, 2 * torch.pi * (1 - (1 / n_theta)), n_theta, device=device)
-
-        # return them back to cartesian and normalize to [-1, 1]
-        R, T = torch.meshgrid(log_r, theta, indexing = 'ij')
-        r_polar = torch.exp(R) * min_dim
-        x = r_polar * torch.cos(T) + (W / 2.0)
-        y = r_polar * torch.sin(T) + (H / 2.0)
-
-        x_norm = (2.0 * x / (W - 1)) - 1.0
-        y_norm = (2.0 * y / (H - 1)) - 1.0
-
-        # sampling of the grid
-        grid = torch.stack([x_norm, y_norm], dim = -1)
-        _local_fourier_cache[cache_key] = grid
-    else:
-        grid = _local_fourier_cache[cache_key]
-    return grid
-
-def to_log_polar(fft_mag, n_r=64, n_theta=64, f_min=1/3840, f_max = 0.707, sigma=0.4, max_radius=20):
-    B, _, H, W = fft_mag.shape
-    device = fft_mag.device
-
-    grid = get_log_polar_grid(H, W, f_min, f_max, n_r, n_theta, device)
-
-    # use grid_sample to index logpolar[r, theta] = fft_mag[x_float, y_float]
-    grid = grid.unsqueeze(0).expand(B, -1, -1, -1)
-    return anisotropic_ewa_triton(fft_mag, grid.to(fft_mag.dtype), sigma=sigma, max_radius=max_radius)
-
 class IRRSmoother:
     def __init__(self, alpha=0.8, motion_threshold=0.15, device = "cpu"):
         self.alpha = alpha
