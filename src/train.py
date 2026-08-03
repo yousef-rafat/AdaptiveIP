@@ -159,9 +159,9 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
 
     # stage 1 with cartesian downsample
     def to_cartesian_downsample_and_model(moire_fft_mag):
-        # Downsample to 16x16. This gives a 2x2 pixel area per 8x8 block.
-        # It perfectly preserves block-level energy distribution and is lightning fast.
-        stage1_input = F.adaptive_avg_pool2d(moire_fft_mag, (16, 16))
+        # 16x16 gives a 2x2 pixel area per 128x128 block.
+        # Max pool preserves the bright spikes without averaging them away like avg_pool.
+        stage1_input = F.adaptive_max_pool2d(moire_fft_mag, (16, 16))
         stage1_logits = model.stage1(stage1_input)
         return stage1_logits
 
