@@ -3,8 +3,6 @@ import numpy as np
 import torch.nn.functional as F
 import torch.utils.checkpoint as cp
 from farneback_flow import get_farneback
-from anisotropic_interpolation import anisotropic_ewa_triton
-
 
 def fft2(img):
     # we use fft-shift because the algorithims and code depend on images being in freq domain

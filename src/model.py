@@ -30,7 +30,7 @@ class DilatedResBlock(nn.Module):
 
 class Stage1Net(nn.Module):
     """Lightweight network for global Cartesian context, outputs block probabilities."""
-    def __init__(self, in_ch=3, base_ch=64, num_layers=8, grid_size=8, bottleneck_ch=16, pool_size=16):
+    def __init__(self, in_ch=3, base_ch=64, num_layers=6, grid_size=8, bottleneck_ch=16):
         super().__init__()
         self.grid_size = grid_size
         self.total_blocks = grid_size * grid_size
@@ -41,23 +41,22 @@ class Stage1Net(nn.Module):
             nn.GELU()
         )
 
-        dilations = [1, 2, 4, 8, 16, 1, 2, 4]
+        dilations = [1, 2, 4, 8, 16, 1]
         layers = [DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]) for i in range(num_layers)]
         self.body = nn.Sequential(*layers)
         
         self.bottleneck = nn.Conv2d(base_ch, bottleneck_ch, kernel_size=1)
-        # Keep pooling at 16x16 so the model has 2x2 spatial resolution per block
-        self.downsample = nn.AdaptiveAvgPool2d((pool_size, pool_size))
-        self.head = nn.Linear(pool_size * pool_size * bottleneck_ch, self.total_blocks)
+        self.downsample = nn.AdaptiveAvgPool2d((grid_size, grid_size))
+        # 1x1 Conv acts as a dynamic, parameter-efficient linear head
+        self.head = nn.Conv2d(bottleneck_ch, 1, kernel_size=1)
 
     def forward(self, x):
         x = self.stem(x)
         x = self.body(x)
         x = self.bottleneck(x)
         x = self.downsample(x)
-        x = x.flatten(1)
         logits = self.head(x)
-        return logits
+        return logits.view(x.size(0), self.total_blocks)
 
 class Stage2Net(nn.Module):
     """Lightweight network for local Cartesian patch refinement (~110K params)."""
@@ -78,10 +77,9 @@ class Stage2Net(nn.Module):
 class MirageNet(nn.Module):
     def __init__(self, in_ch=3, grid_size=8):
         super().__init__()
-        # log-polar map
-        self.stage1 = Stage1Net(in_ch=in_ch, base_ch=80, num_layers=9, grid_size=grid_size)
+        # stage1 should be ~600k params, stage2 ~150k params, total ~750k params
+        self.stage1 = Stage1Net(in_ch=in_ch, base_ch=64, num_layers=6, grid_size=grid_size)
         
-        # cartesian fft map
         self.stage2 = Stage2Net(in_ch=1, base_ch=32)
 
         nn.init.zeros_(self.stage1.head.weight)
@@ -90,12 +88,12 @@ class MirageNet(nn.Module):
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
-    def forward(self, moire_lp, patches):
+    def forward(self, stage1_input, patches):
         """
-        moire_lp: (B, 3, 128, 128)
+        stage1_input: (B, 3, 16, 16)  <-- Cartesian downsampled FFT
         patches: (B*K, 1, patch_size, patch_size)
         """
-        stage1_logits = self.stage1(moire_lp)
+        stage1_logits = self.stage1(stage1_input)
         stage2_logits = self.stage2(patches)
         
         return stage1_logits, stage2_logits
