@@ -273,13 +273,15 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     coord_x = torch.arange(0, PATCH_SIZE, device=device).float().view(1, 1, 1, PATCH_SIZE)
     coord_y = torch.arange(0, PATCH_SIZE, device=device).float().view(1, 1, PATCH_SIZE, 1)
     
-    local_x = (stage2_probs * coord_x).sum(dim=(-2, -1))
-    local_y = (stage2_probs * coord_y).sum(dim=(-2, -1))
+    sum_probs = stage2_probs.sum(dim=(-2, -1)).unsqueeze(-1).unsqueeze(-1) + 1e-8
+    
+    local_x = (stage2_probs * coord_x).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
+    local_y = (stage2_probs * coord_y).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
     
     # Convert local patch coordinates back to global coordinates
     refined_x = (crop_centers_x - half) + local_x
     refined_y = (crop_centers_y - half) + local_y
-    
+
     # Shift to be centered around 0 for render_notch_filter
     refined_x = refined_x - (W / 2.0)
     refined_y = refined_y - (H / 2.0)
@@ -315,8 +317,18 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
 
     total_loss = None
     std = attentuation_mask.detach().abs().std().item()
-    mean = attentuation_mask.detach().mean().item()
     other_loss = (None, None, None)
+
+    sample_x = (refined_x + (W / 2.0)).long().clamp(0, W - 1)
+    sample_y = (refined_y + (H / 2.0)).long().clamp(0, H - 1)
+    
+    # gather values at the predicted (x, y) locations from the attentuation_mask
+    b_idx = torch.arange(BT, device=device).unsqueeze(1).expand(-1, K)
+    # get the depth values at the predicted locations
+    target_depths = attentuation_mask.detach()[b_idx, 0, sample_y, sample_x]
+    
+    # the mean depth at the target locations. 1.0 = doing nothing, 0.0 = full notch.
+    mean_at_target = target_depths.mean().item()
     del attentuation_mask, fft_img_updated, moire_fft_img
 
     if call_loss:
@@ -346,7 +358,7 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         total_loss = loss1 + loss2 + (loss3 * loss3_weight)
         other_loss = (loss3.item(), loss1.item(), loss2.item())
 
-    return MirageReturn(clean_img=img_updated, loss=total_loss, mask_mean=mean, mask_std=std, other_loss=other_loss)
+    return MirageReturn(clean_img=img_updated, loss=total_loss, mask_mean=mean_at_target, mask_std=std, other_loss=other_loss)
 
 def download_imagenet(dest_dir="./data"):
     dest_dir = os.path.abspath(dest_dir)
@@ -497,7 +509,7 @@ def train(is_video = False):
             with torch.no_grad():
                 noisy_img, moire_noise = extract_apply_moire(clean_img, noisy_img, device)
 
-            output = forward_pass(noisy_img.to(dtype), moire_noise, clean_img.to(dtype), model.module, device, call_loss=True, is_video=is_video)
+            output = forward_pass(noisy_img.to(dtype), moire_noise, clean_img.to(dtype), model.module, device, call_loss=True, epoch=epoch, is_video=is_video)
             loss = output.loss
 
             loss /= accum_grad

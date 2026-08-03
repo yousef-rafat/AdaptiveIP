@@ -83,9 +83,6 @@ class MirageNet(nn.Module):
 
         nn.init.zeros_(self.stage1.head.weight)
         nn.init.zeros_(self.stage1.head.bias)
-        
-        nn.init.zeros_(self.stage2.net[-1].weight)
-        nn.init.zeros_(self.stage2.net[-1].bias)
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
