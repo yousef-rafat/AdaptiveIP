@@ -29,10 +29,12 @@ class DilatedResBlock(nn.Module):
         return self.act2(x + res)
 
 class Stage1Net(nn.Module):
-    """Heavy network for global Log-Polar context (~880K params)."""
-    def __init__(self, in_ch=3, base_ch=64, num_layers=8, grid_size=8):
+    """Lightweight network for global Cartesian context, outputs block probabilities."""
+    def __init__(self, in_ch=3, base_ch=64, num_layers=8, grid_size=8, bottleneck_ch=16, pool_size=16):
         super().__init__()
         self.grid_size = grid_size
+        self.total_blocks = grid_size * grid_size
+        
         self.stem = nn.Sequential(
             nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
             nn.GroupNorm(8, base_ch),
@@ -43,13 +45,19 @@ class Stage1Net(nn.Module):
         layers = [DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]) for i in range(num_layers)]
         self.body = nn.Sequential(*layers)
         
-        self.head = nn.Conv2d(base_ch, 1, kernel_size=1)
+        self.bottleneck = nn.Conv2d(base_ch, bottleneck_ch, kernel_size=1)
+        # Keep pooling at 16x16 so the model has 2x2 spatial resolution per block
+        self.downsample = nn.AdaptiveAvgPool2d((pool_size, pool_size))
+        self.head = nn.Linear(pool_size * pool_size * bottleneck_ch, self.total_blocks)
 
     def forward(self, x):
         x = self.stem(x)
         x = self.body(x)
-        x = self.head(x)
-        return x
+        x = self.bottleneck(x)
+        x = self.downsample(x)
+        x = x.flatten(1)
+        logits = self.head(x)
+        return logits
 
 class Stage2Net(nn.Module):
     """Lightweight network for local Cartesian patch refinement (~110K params)."""
