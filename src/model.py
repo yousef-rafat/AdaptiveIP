@@ -59,20 +59,30 @@ class Stage1Net(nn.Module):
         return logits.view(x.size(0), self.total_blocks)
 
 class Stage2Net(nn.Module):
-    """Lightweight network for local Cartesian patch refinement (~110K params)."""
+    """Lightweight network for local Cartesian patch refinement."""
     def __init__(self, in_ch=1, base_ch=48):
         super().__init__()
-        self.net = nn.Sequential(
+        self.stem = nn.Sequential(
             nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
             nn.GroupNorm(8, base_ch),
             nn.GELU(),
             DilatedResBlock(base_ch, dilation=1),
             DilatedResBlock(base_ch, dilation=1),
-            nn.Conv2d(base_ch, 1, kernel_size=1)
+        )
+        # Head 1: Localization heatmap (driven by loss2)
+        self.heatmap_head = nn.Conv2d(base_ch, 1, kernel_size=1)
+        # Head 2: Depth/Attenuation scalar (driven by loss3)
+        self.depth_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(base_ch, 1)
         )
 
     def forward(self, x):
-        return self.net(x)
+        feat = self.stem(x)
+        heatmap_logits = self.heatmap_head(feat)
+        depth_logits = self.depth_head(feat)
+        return heatmap_logits, depth_logits
 
 class MirageNet(nn.Module):
     def __init__(self, in_ch=3, grid_size=8):

@@ -103,6 +103,7 @@ class MirageReturn:
     loss: torch.Tensor = None
     other_loss: tuple = None
     stage1_acc_val: float = None
+    other_mean: tuple = None
 
 def soft_dice_loss(pred_mask, target_mask, smooth=1e-6):
     intersection = (pred_mask * target_mask).sum(dim=(-2, -1))
@@ -203,16 +204,29 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         true_block_idx_pos = true_block_idx_1d[:, :K_pos]
         
         # sample hard negatives that don't contain moire in them
+                # sample hard negatives that don't contain moire in them
         with torch.no_grad():
-            # Use sigmoid, NOT softmax, because stage1 uses BCE (independent probabilities)
             probs = torch.sigmoid(stage1_logits)
-            # mask out ALL true spikes to avoid sampling them as negatives
+            # mask out the true spikes
             probs.scatter_(1, true_block_idx_1d, 0.0)
             
-            # take the top K_neg * 4 candidates to sample from
+            # Mask out immediate spatial neighbors of true spikes
+            # convert 1D true indices to 2D (x, y)
+            true_y_2d = true_block_idx_1d // GRID_SIZE
+            true_x_2d = true_block_idx_1d % GRID_SIZE
+            
+            # create a 3x3 grid of neighbors around each true spike
+            dy, dx = torch.meshgrid(torch.tensor([-1,0,1], device=device), torch.tensor([-1,0,1], device=device), indexing='ij')
+            neighbor_y = (true_y_2d.unsqueeze(-1) + dy.flatten()).clamp(0, GRID_SIZE - 1)
+            neighbor_x = (true_x_2d.unsqueeze(-1) + dx.flatten()).clamp(0, GRID_SIZE - 1)
+            neighbor_idx_1d = (neighbor_y * GRID_SIZE + neighbor_x).flatten(start_dim=1) # (BT, K*9)
+            
+            probs.scatter_(1, neighbor_idx_1d, 0.0)
+            
+            # now we sample the hard negatives
             _, candidate_indices = torch.topk(probs, K_neg * 4, dim=1)
             rand_perm = torch.randperm(K_neg * 4, device=device)[:K_neg]
-            hard_neg_indices = candidate_indices[:, rand_perm] # Shape: (BT, 8)
+            hard_neg_indices = candidate_indices[:, rand_perm]
             
             # combine the positive and negative 1D indices
             all_crop_indices = torch.cat([true_block_idx_pos, hard_neg_indices], dim=1) # Shape: (BT, K)
@@ -252,7 +266,8 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     patches = F.grid_sample(fft_mag_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
 
     # stage 2 forward & loss
-    stage2_logits = cp.checkpoint(model.stage2, patches, use_reentrant=False)
+    stage2_logits, depth_logit = cp.checkpoint(model.stage2, patches, use_reentrant=False)
+    depth = torch.sigmoid(depth_logit).view(BT, K)
 
     if call_loss:
         # compute the local coordinates of the true spikes within the patches
@@ -285,7 +300,7 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     local_x = (stage2_probs * coord_x).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
     local_y = (stage2_probs * coord_y).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
     
-    # Convert local patch coordinates back to global coordinates
+    # refine the global coordinates of the moire spikes using the local offsets predicted by stage 2
     refined_x = (crop_centers_x - half) + local_x
     refined_y = (crop_centers_y - half) + local_y
 
@@ -293,17 +308,14 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     refined_x = refined_x - (W / 2.0)
     refined_y = refined_y - (H / 2.0)
 
-    confidence = stage2_probs.amax(dim=(-2, -1))
     if call_loss and epoch < 3:
         # force depth=1.0 during warmup so Stage 2 learns to 
         # localize without loss3 interfering and suppressing it.
-        depth = torch.ones_like(confidence)
-    elif call_loss:
-        depth = confidence # Soft: let loss3 shape it after warmup
-    else:
-        # TODO: WILL RETURN WHEN TRAINING FINISHES
-        #depth = torch.where(confidence > 0.5, confidence, torch.zeros_like(confidence))
-        depth = confidence
+        depth = torch.ones_like(depth)
+
+    # uncomment at inference time
+    #if not call_loss:
+    #    depth = torch.where(depth > 0.5, depth, torch.zeros_like(depth))
     returned_mask = render_notch_filter(refined_x, refined_y, depth, (H, W), device, sigma=NOTCH_SIGMA)
 
     pixel_space_r = get_dc_mask(H, W, device)
@@ -336,8 +348,12 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     # get the depth values at the predicted locations
     target_depths = attentuation_mask.detach()[b_idx, 0, sample_y, sample_x]
     
+    # split into Pos and Neg for logging
+    mean_at_target_pos = target_depths[:, :K_pos].mean().item()
+    mean_at_target_neg = target_depths[:, K_pos:].mean().item()
+
     # the mean depth at the target locations. 1.0 = doing nothing, 0.0 = full notch.
-    mean_at_target = target_depths.mean().item()
+    mean_at_target = (mean_at_target_pos + mean_at_target_neg) / 2.0
     del attentuation_mask, fft_img_updated, moire_fft_img
 
     if call_loss:
@@ -367,7 +383,10 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         total_loss = loss1 + loss2 + (loss3 * loss3_weight)
         other_loss = (loss3.item(), loss1.item(), loss2.item())
 
-    return MirageReturn(clean_img=img_updated, loss=total_loss, mask_mean=mean_at_target, mask_std=std, other_loss=other_loss, stage1_acc_val=stage1_acc_val)
+    return MirageReturn(
+        clean_img=img_updated, loss=total_loss, mask_mean=mean_at_target, mask_std=std,
+        other_loss=other_loss, stage1_acc_val=stage1_acc_val, other_mean=(mean_at_target_pos, mean_at_target_neg)
+    )
 
 def download_imagenet(dest_dir="./data"):
     dest_dir = os.path.abspath(dest_dir)
@@ -493,7 +512,8 @@ def train(is_video = False):
         print("started training")
         print(f"model size: {model.module.count_parameters()}")
 
-    for epoch in range(1, num_epochs + 1):
+    start_epoch = 5
+    for epoch in range(start_epoch, num_epochs + 1 + start_epoch):
         if local_rank == 0:
             print(f"Epoch: {epoch}")
 
@@ -542,7 +562,8 @@ def train(is_video = False):
         if local_rank == 0:
             stage1_val = output.stage1_acc_val
             print(
-                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f} | Smoothed STD: {smoothed_std:.5f} | Stage1 Acc: {stage1_val:.5f}",
+                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}"
+                f"| Smoothed STD: {smoothed_std:.5f} | Stage1 Acc: {stage1_val:.5f} | Pos/Neg Mean: {output.other_mean[0]:.5f}/{output.other_mean[1]:.5f}",
                 flush=True
             )
             loss3_val, loss1_val, loss2_val = output.other_loss
@@ -588,6 +609,7 @@ def train(is_video = False):
     if local_rank == 0:
         plot_final_results(cleaned_img, clean_img, noisy_img)
         save_file(model.module.state_dict(), "model.safetensors")
+        torch.save({'epoch': epoch, 'optimizer_state': optimizer.state_dict(),}, "optimizer_checkpoint.pt")
 
     dist.destroy_process_group()
 
