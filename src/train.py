@@ -75,26 +75,6 @@ def gaussian_kernel(kernel_size = 11, sigma = 1.5, channels = 3, device = "cpu")
     k = k.expand(channels, 1, kernel_size, kernel_size)
     return k
 
-def ssim(img1, img2, kernel_size=11, sigma=1.5, channels=3, device="cpu", size_average=True):
-    p = kernel_size // 2
-    kernel = gaussian_kernel(kernel_size, sigma, channels, device)
-    mu1 = F.conv2d(img1, kernel, padding=p, groups=channels)
-    mu2 = F.conv2d(img2, kernel, padding=p, groups=channels)
-
-    mu1_sq = mu1 ** 2
-    mu2_sq = mu2 ** 2
-    mu1_mu2 = mu1 * mu2
-
-    sigma1_sq = F.conv2d(img1 * img1, kernel, padding=p, groups=channels) - mu1_sq
-    sigma2_sq = F.conv2d(img2 * img2, kernel, padding=p, groups=channels) - mu2_sq
-    sigma12 = F.conv2d(img1 * img2, kernel, padding=p, groups=channels) - mu1_mu2
-
-    C1 = 0.01 ** 2
-    C2 = 0.03 ** 2
-
-    ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
-    return ssim_map.mean() if size_average else ssim_map.mean((1, 2, 3))
-
 @dataclass
 class MirageReturn:
     clean_img: torch.Tensor
@@ -125,14 +105,12 @@ def get_dc_mask(H, W, device):
     return _cache[cache_key]
 
 # TODO: video
-def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss=True, epoch=0, is_video=False):
+def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss=True, is_video=False):
     GLOBAL_MIN = -10.5
     GLOBAL_MAX = 40.0
 
-    # define constants for loss and filtering
     LOCALIZATION_SIGMA = 4.0
-    NOTCH_SIGMA = 2.0
-    SSIM_SIGMA = 1.5
+    NOTCH_SIGMA = 1.0
     K = 16
     ksize = 31
     
@@ -158,17 +136,10 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
     del spectral_residual_mag
 
-    # stage 1 with cartesian downsample
-    def to_cartesian_downsample_and_model(moire_fft_mag):
-        # 16x16 gives a 2x2 pixel area per 128x128 block.
-        # Max pool preserves the bright spikes without averaging them away like avg_pool.
-        stage1_input = F.adaptive_max_pool2d(moire_fft_mag, (16, 16))
-        stage1_logits = model.stage1(stage1_input)
-        return stage1_logits
+    # stage 1 with cartesian downsample (max pooling)
+    stage1_input = F.adaptive_max_pool2d(moire_fft_mag, (16, 16))
+    stage1_logits = model.stage1(stage1_input)
 
-    stage1_logits = cp.checkpoint(to_cartesian_downsample_and_model, moire_fft_mag, use_reentrant=False)
-
-    # get the top K predicted moire locations from stage 1
     if call_loss:
         moire_noise = moire_noise.view(BT, C, H, W).to(device)
         noise_fft_img = fft2(moire_noise)
@@ -183,68 +154,36 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         true_y = (true_topk_indices // W).float()
         true_x = (true_topk_indices % W).float()
 
-        # Compute 1D block indices for the loss/metric
         true_block_x = (true_x / BLOCK_SIZE).long().clamp(0, GRID_SIZE - 1)
         true_block_y = (true_y / BLOCK_SIZE).long().clamp(0, GRID_SIZE - 1)
-        true_block_idx_1d = (true_block_y * GRID_SIZE + true_block_x).long() # Shape: (BT, K)
+        true_block_idx_1d = (true_block_y * GRID_SIZE + true_block_x).long()
 
         loss1 = stage1_loss(stage1_logits, true_block_idx_1d)
         stage1_acc_val = stage1_iou_accuracy(stage1_logits, true_block_idx_1d)
+        
+        # Select K_pos true positives and K_neg random negatives for stage 2
+        K_pos = K // 2
+        K_neg = K - K_pos
+        true_block_idx_pos = true_block_idx_1d[:, :K_pos]
+
+        with torch.no_grad():
+            # Random negatives, decoupled from Stage 1's predictions
+            rand_scores = torch.rand(BT, GRID_SIZE * GRID_SIZE, device=device)
+            rand_scores.scatter_(1, true_block_idx_1d, -1.0)  # exclude true blocks
+            _, neg_block_idx = torch.topk(rand_scores, K_neg, dim=1)
+
+        all_crop_indices = torch.cat([true_block_idx_pos, neg_block_idx], dim=1)  # (BT, K)
     else:
         loss1 = torch.tensor(0.0, device=device)
         stage1_acc_val = 0.0
+        with torch.no_grad():
+            _, all_crop_indices = torch.topk(stage1_logits, K, dim=1)
 
-    # patch cropping (Teacher Forcing vs Inference)
-    if call_loss:
-        # TEACHER FORCING
-        K_pos = K // 2  # 8 true spikes
-        K_neg = K - K_pos # 8 hard negatives
-        
-        # Use the first K_pos true 1D indices
-        true_block_idx_pos = true_block_idx_1d[:, :K_pos]
-        
-        # sample hard negatives that don't contain moire in them
-                # sample hard negatives that don't contain moire in them
-        with torch.no_grad():
-            probs = torch.sigmoid(stage1_logits)
-            # mask out the true spikes
-            probs.scatter_(1, true_block_idx_1d, 0.0)
-            
-            # Mask out immediate spatial neighbors of true spikes
-            # convert 1D true indices to 2D (x, y)
-            true_y_2d = true_block_idx_1d // GRID_SIZE
-            true_x_2d = true_block_idx_1d % GRID_SIZE
-            
-            # create a 3x3 grid of neighbors around each true spike
-            dy, dx = torch.meshgrid(torch.tensor([-1,0,1], device=device), torch.tensor([-1,0,1], device=device), indexing='ij')
-            neighbor_y = (true_y_2d.unsqueeze(-1) + dy.flatten()).clamp(0, GRID_SIZE - 1)
-            neighbor_x = (true_x_2d.unsqueeze(-1) + dx.flatten()).clamp(0, GRID_SIZE - 1)
-            neighbor_idx_1d = (neighbor_y * GRID_SIZE + neighbor_x).flatten(start_dim=1) # (BT, K*9)
-            
-            probs.scatter_(1, neighbor_idx_1d, 0.0)
-            
-            # now we sample the hard negatives
-            _, candidate_indices = torch.topk(probs, K_neg * 4, dim=1)
-            rand_perm = torch.randperm(K_neg * 4, device=device)[:K_neg]
-            hard_neg_indices = candidate_indices[:, rand_perm]
-            
-            # combine the positive and negative 1D indices
-            all_crop_indices = torch.cat([true_block_idx_pos, hard_neg_indices], dim=1) # Shape: (BT, K)
-            
-            # convert 1D indices back to 2D grid coordinates for cropping
-            crop_grid_y = (all_crop_indices // GRID_SIZE).float()
-            crop_grid_x = (all_crop_indices % GRID_SIZE).float()
-            crop_centers_x = crop_grid_x * BLOCK_SIZE + (BLOCK_SIZE / 2.0)
-            crop_centers_y = crop_grid_y * BLOCK_SIZE + (BLOCK_SIZE / 2.0)
-    else:
-        # INFERENCE: Use Stage 1 predictions to guess where the spikes are
-        with torch.no_grad():
-            _, pred_topk_indices = torch.topk(stage1_logits, K, dim=1)
-            
-            crop_grid_y = (pred_topk_indices // GRID_SIZE).float()
-            crop_grid_x = (pred_topk_indices % GRID_SIZE).float()
-            crop_centers_x = crop_grid_x * BLOCK_SIZE + (BLOCK_SIZE / 2.0)
-            crop_centers_y = crop_grid_y * BLOCK_SIZE + (BLOCK_SIZE / 2.0)
+    # convert 1D indices back to 2D grid coordinates for cropping
+    crop_grid_y = (all_crop_indices // GRID_SIZE).float()
+    crop_grid_x = (all_crop_indices % GRID_SIZE).float()
+    crop_centers_x = crop_grid_x * BLOCK_SIZE + (BLOCK_SIZE / 2.0)
+    crop_centers_y = crop_grid_y * BLOCK_SIZE + (BLOCK_SIZE / 2.0)
 
     # Crop PATCH_SIZE x PATCH_SIZE patches using grid_sample
     half = PATCH_SIZE // 2
@@ -260,62 +199,73 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     
     grid = torch.stack([sample_x, sample_y], dim=-1).view(BT * K, PATCH_SIZE, PATCH_SIZE, 2)
     fft_mag_exp = moire_fft_mag.mean(dim=1, keepdim=True).expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
-
-    del moire_fft_mag
     
     patches = F.grid_sample(fft_mag_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
+    del fft_mag_exp, moire_fft_mag
 
-    # stage 2 forward & loss
-    stage2_logits, depth_logit = cp.checkpoint(model.stage2, patches, use_reentrant=False)
-    depth = torch.sigmoid(depth_logit).view(BT, K)
+    # stage 2 forward
+    heatmap_logits, depth_logits = cp.checkpoint(model.stage2, patches, use_reentrant=False)
+    depth_logits = depth_logits.view(BT, K)
 
     if call_loss:
-        # compute the local coordinates of the true spikes within the patches
-        local_true_x = true_x[:, :K_pos] - (crop_centers_x[:, :K_pos] - half)
-        local_true_y = true_y[:, :K_pos] - (crop_centers_y[:, :K_pos] - half)
-        local_true_x = local_true_x.clamp(0, PATCH_SIZE - 1)
-        local_true_y = local_true_y.clamp(0, PATCH_SIZE - 1)
+        # --- LOSS 2: Localization heatmap ---
+        local_true_x = (true_x[:, :K_pos] - (crop_centers_x[:, :K_pos] - half)).clamp(0, PATCH_SIZE - 1)
+        local_true_y = (true_y[:, :K_pos] - (crop_centers_y[:, :K_pos] - half)).clamp(0, PATCH_SIZE - 1)
+        target_gaussian = get_stage2_targets(local_true_x, local_true_y, PATCH_SIZE, LOCALIZATION_SIGMA, device)
         
-        # generate Gaussians for true spikes. Shape: (BT * K_pos, 1, P, P)
-        target_gaussian_pos = get_stage2_targets(local_true_x, local_true_y, PATCH_SIZE, LOCALIZATION_SIGMA, device)
-        
-        # generate all-zeros for hard negatives. Shape: (BT * K_neg, 1, P, P)
-        target_gaussian_neg = torch.zeros(BT * K_neg, 1, PATCH_SIZE, PATCH_SIZE, device=device)
-        
-        # combine them on dim=0. Final shape: (BT * K, 1, P, P)
-        target_gaussian = torch.cat([target_gaussian_pos, target_gaussian_neg], dim=0)
-        
-        loss2 = stage2_loss(stage2_logits, target_gaussian)
-    else:
-        loss2 = torch.tensor(0.0, device=device)
+        heatmap_pos = heatmap_logits.view(BT, K, 1, PATCH_SIZE, PATCH_SIZE)[:, :K_pos].reshape(BT * K_pos, 1, PATCH_SIZE, PATCH_SIZE)
+        loss2 = stage2_loss(heatmap_pos, target_gaussian)
 
-    # stage 2 inference to get the refined (x, y) locations of the moire spikes
-    stage2_probs = torch.sigmoid(stage2_logits).view(BT, K, PATCH_SIZE, PATCH_SIZE)
+        with torch.no_grad():
+            # --- DEBUG: Compute mean pixel error for stage 2 localization ---
+            stage2_probs_dbg = torch.sigmoid(heatmap_pos)
+            coord_x = torch.arange(PATCH_SIZE, device=device).float().view(1, 1, 1, PATCH_SIZE)
+            coord_y = torch.arange(PATCH_SIZE, device=device).float().view(1, 1, PATCH_SIZE, 1)
+            sp = stage2_probs_dbg.sum(dim=(-2, -1)) + 1e-8
+            pred_x = (stage2_probs_dbg * coord_x).sum(dim=(-2, -1)) / sp
+            pred_y = (stage2_probs_dbg * coord_y).sum(dim=(-2, -1)) / sp
+            px_error = torch.sqrt((pred_x - local_true_x) ** 2 + (pred_y - local_true_y) ** 2)
+            mean_px_error = px_error.mean().item()
+
+        # --- LOSS DEPTH: Direct supervision from isolated noise ---
+        noise_fft_exp = noise_fft_mag.mean(dim=1, keepdim=True).expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
+        noise_patches = F.grid_sample(noise_fft_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
+        target_depth = noise_patches.amax(dim=(-2, -1)).view(BT, K).clamp(0, 1)
+        
+        loss_depth = F.binary_cross_entropy_with_logits(depth_logits, target_depth)
+
+        total_loss = loss1 + loss2 + loss_depth
+        other_loss = (loss_depth.item(), loss1.item(), loss2.item())
+        
+        return MirageReturn(
+            clean_img=None,
+            loss=total_loss, 
+            mask_mean=0.0, 
+            mask_std=0.0, 
+            other_loss=other_loss, 
+            stage1_acc_val=stage1_acc_val, 
+            other_mean=(mean_px_error, loss_depth.item())
+        )
+
+    # --- INFERENCE / VALIDATION ONLY ---
+    stage2_probs = torch.sigmoid(heatmap_logits).view(BT, K, PATCH_SIZE, PATCH_SIZE)
     
     coord_x = torch.arange(0, PATCH_SIZE, device=device).float().view(1, 1, 1, PATCH_SIZE)
     coord_y = torch.arange(0, PATCH_SIZE, device=device).float().view(1, 1, PATCH_SIZE, 1)
-    
     sum_probs = stage2_probs.sum(dim=(-2, -1)).unsqueeze(-1).unsqueeze(-1) + 1e-8
     
     local_x = (stage2_probs * coord_x).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
     local_y = (stage2_probs * coord_y).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
     
-    # refine the global coordinates of the moire spikes using the local offsets predicted by stage 2
     refined_x = (crop_centers_x - half) + local_x
     refined_y = (crop_centers_y - half) + local_y
 
-    # Shift to be centered around 0 for render_notch_filter
     refined_x = refined_x - (W / 2.0)
     refined_y = refined_y - (H / 2.0)
 
-    if call_loss and epoch < 3:
-        # force depth=1.0 during warmup so Stage 2 learns to 
-        # localize without loss3 interfering and suppressing it.
-        depth = torch.ones_like(depth)
-
-    # uncomment at inference time
-    #if not call_loss:
-    #    depth = torch.where(depth > 0.5, depth, torch.zeros_like(depth))
+    # use the predicted depth directly here
+    depth = torch.sigmoid(depth_logits)
+    
     returned_mask = render_notch_filter(refined_x, refined_y, depth, (H, W), device, sigma=NOTCH_SIGMA)
 
     pixel_space_r = get_dc_mask(H, W, device)
@@ -332,60 +282,16 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         fft_chunk = moire_fft_img[i:i+chunk]
         fft_img_updated_chunks.append(fft_chunk * mask_chunk)
     fft_img_updated = torch.cat(fft_img_updated_chunks, dim=0)
-    del fft_img_updated_chunks, attentuation_mask_expanded
+    del fft_img_updated_chunks, attentuation_mask_expanded, moire_fft_img
 
     img_updated = ifft2(fft_img_updated)
 
-    total_loss = None
-    std = attentuation_mask.detach().abs().std().item()
-    other_loss = (None, None, None)
-
-    sample_x = (refined_x + (W / 2.0)).long().clamp(0, W - 1)
-    sample_y = (refined_y + (H / 2.0)).long().clamp(0, H - 1)
-    
-    # gather values at the predicted (x, y) locations from the attentuation_mask
-    b_idx = torch.arange(BT, device=device).unsqueeze(1).expand(-1, K)
-    # get the depth values at the predicted locations
-    target_depths = attentuation_mask.detach()[b_idx, 0, sample_y, sample_x]
-    
-    # split into Pos and Neg for logging
-    mean_at_target_pos = target_depths[:, :K_pos].mean().item()
-    mean_at_target_neg = target_depths[:, K_pos:].mean().item()
-
-    # the mean depth at the target locations. 1.0 = doing nothing, 0.0 = full notch.
-    mean_at_target = (mean_at_target_pos + mean_at_target_neg) / 2.0
-    del attentuation_mask, fft_img_updated, moire_fft_img
-
-    if call_loss:
-        if torch.is_complex(img_updated):
-            img_updated = img_updated.real
-
-        # to avoid suppression, we only allow loss3 after the third epoch 3
-        if epoch < 3:
-            loss3_weight = 0.0
-        else:
-            loss3_weight = min(1.0, (epoch - 2) * 0.5) # Ramp 0.5 -> 1.0
-            
-        if loss3_weight > 0.0:
-            img_updated_clamped = torch.clamp(img_updated, 0.0, 1.0)
-            
-            ssim_args = {"kernel_size": ksize, "sigma": SSIM_SIGMA, "channels": C, "device": device}
-            def run_ssim(img1, img2):
-                return ssim(img1, img2, **ssim_args)
-    
-            ssim_noisy = cp.checkpoint(run_ssim, moire_batch, clean_batch, use_reentrant=False)
-            ssim_cleaned = cp.checkpoint(run_ssim, img_updated_clamped, clean_batch, use_reentrant=False)
-    
-            loss3 = ssim_noisy - ssim_cleaned
-        else:
-            loss3 = torch.tensor(0.0, device=device)
-
-        total_loss = loss1 + loss2 + (loss3 * loss3_weight)
-        other_loss = (loss3.item(), loss1.item(), loss2.item())
+    if torch.is_complex(img_updated):
+        img_updated = img_updated.real
 
     return MirageReturn(
-        clean_img=img_updated, loss=total_loss, mask_mean=mean_at_target, mask_std=std,
-        other_loss=other_loss, stage1_acc_val=stage1_acc_val, other_mean=(mean_at_target_pos, mean_at_target_neg)
+        clean_img=img_updated, loss=None, mask_mean=0.0, mask_std=0.0,
+        other_loss=(None, None, None), stage1_acc_val=0.0, other_mean=(0.0, 0.0)
     )
 
 def download_imagenet(dest_dir="./data"):
@@ -538,7 +444,7 @@ def train(is_video = False):
             with torch.no_grad():
                 noisy_img, moire_noise = extract_apply_moire(clean_img, noisy_img, device)
 
-            output = forward_pass(noisy_img.to(dtype), moire_noise, clean_img.to(dtype), model.module, device, call_loss=True, epoch=epoch, is_video=is_video)
+            output = forward_pass(noisy_img.to(dtype), moire_noise, clean_img.to(dtype), model.module, device, call_loss=True, is_video=is_video)
             loss = output.loss
 
             loss /= accum_grad
@@ -563,7 +469,7 @@ def train(is_video = False):
             stage1_val = output.stage1_acc_val
             print(
                 f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}"
-                f"| Smoothed STD: {smoothed_std:.5f} | Stage1 Acc: {stage1_val:.5f} | Pos/Neg Mean: {output.other_mean[0]:.5f}/{output.other_mean[1]:.5f}",
+                f"| Smoothed STD: {smoothed_std:.5f} | Stage1 Acc: {stage1_val:.5f} | Pix Err/Depth: {output.other_mean[0]:.5f}/{output.other_mean[1]:.5f}",
                 flush=True
             )
             loss3_val, loss1_val, loss2_val = output.other_loss
