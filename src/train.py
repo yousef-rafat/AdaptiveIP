@@ -324,26 +324,40 @@ def download_imagenet(dest_dir="./data"):
     return os.path.join(extracted_path, "train")
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
-    _, ax = plt.subplots(1, 3, figsize=(18, 6))
+    _, ax = plt.subplots(2, 3, figsize=(18, 12))
 
     if torch.is_complex(cleaned_img):
         cleaned_img = cleaned_img.real
 
     cleaned_img = torch.clip(cleaned_img, 0, 1)
+    
+    cleaned_img_fft_mag = torch.log(torch.abs(fft2(cleaned_img)) + 1e-8)
+    original_img_fft_mag = torch.log(torch.abs(fft2(original_img)) + 1e-8)
+    noisy_img_fft_mag = torch.log(torch.abs(fft2(noisy_img)) + 1e-8)
 
-    ax[0].imshow(cleaned_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
-    ax[1].imshow(original_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
-    ax[2].imshow(noisy_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
+    # the images
+    ax[0, 0].imshow(cleaned_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
+    ax[0, 1].imshow(original_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
+    ax[0, 2].imshow(noisy_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
+    
+    # the ffts
+    ax[1, 0].imshow(cleaned_img_fft_mag[0].squeeze().detach().cpu().numpy(), cmap='gray')
+    ax[1, 1].imshow(original_img_fft_mag[0].squeeze().detach().cpu().numpy(), cmap='gray')
+    ax[1, 2].imshow(noisy_img_fft_mag[0].squeeze().detach().cpu().numpy(), cmap='gray')
 
-    ax[0].axis("off")
-    ax[1].axis("off")
-    ax[2].axis("off")
+    for row in ax:
+        for a in row: 
+            a.axis("off")
 
-    ax[0].set_title("Cleaned Image")
-    ax[1].set_title("Original Clean Image")
-    ax[2].set_title("Noisy Image")
+    ax[0, 0].set_title("Cleaned Image")
+    ax[0, 1].set_title("Original Clean Image")
+    ax[0, 2].set_title("Noisy Image")
+    ax[1, 0].set_title("Cleaned Image FFT")
+    ax[1, 1].set_title("Original Clean Image FFT")
+    ax[1, 2].set_title("Noisy Image FFT")
 
     plt.savefig("compare.png")
+    plt.close()
 
 def split_decay(model, weight_decay, lr=1e-3):
     decay, no_decay = [], []
@@ -436,6 +450,8 @@ def train(is_video = False):
             print(f"Epoch: {epoch}")
 
         smoothed_loss = None
+        smoothed_acc = None
+        smoothed_loss1 = smoothed_loss2 = smoothed_loss3 = None
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
@@ -468,22 +484,26 @@ def train(is_video = False):
 
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
+                smoothed_acc = output.stage1_acc_val
+                smoothed_loss1, smoothed_loss2, smoothed_loss3 = output.other_loss[1], output.other_loss[2], output.other_loss[0]
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
+                smoothed_acc = smoothed_acc * ema_loss + (1 - ema_loss) * output.stage1_acc_val
+                smoothed_loss1 = smoothed_loss1 * ema_loss + (1 - ema_loss) * output.other_loss[1]
+                smoothed_loss2 = smoothed_loss2 * ema_loss + (1 - ema_loss) * output.other_loss[2]
+                smoothed_loss3 = smoothed_loss3 * ema_loss + (1 - ema_loss) * output.other_loss[0]
 
         if local_rank == 0:
-            stage1_val = output.stage1_acc_val
             other_mean = output.other_mean
             other_depth = output.other_depth
             print(
-                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Stage1 Acc: {stage1_val:.5f} |"
+                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Stage1 Acc: {smoothed_acc:.5f} |"
                 f" Pix Err/Depth: {other_mean[0]:.5f}/{other_mean[1]:.5f} | "
                 f"Depth Stats: {other_depth[0]:.5f}/{other_depth[1]:.5f}/{other_depth[2]:.5f} | ",
                 flush=True
             )
-            loss3_val, loss1_val, loss2_val = output.other_loss
             with torch.no_grad():
-                print(f"raw: loss1={loss1_val:.5f} loss2={loss2_val:.5f} loss3={loss3_val:.5f}", flush=True)
+                print(f"raw: loss1={smoothed_loss1:.5f} loss2={smoothed_loss2:.5f} loss3={smoothed_loss3:.5f}", flush=True)
 
         scheduler.step()
 
