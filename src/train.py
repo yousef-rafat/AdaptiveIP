@@ -78,12 +78,11 @@ def gaussian_kernel(kernel_size = 11, sigma = 1.5, channels = 3, device = "cpu")
 @dataclass
 class MirageReturn:
     clean_img: torch.Tensor
-    mask_mean: float
-    mask_std: float
     loss: torch.Tensor = None
     other_loss: tuple = None
     stage1_acc_val: float = None
     other_mean: tuple = None
+    other_depth: tuple = None
 
 def soft_dice_loss(pred_mask, target_mask, smooth=1e-6):
     intersection = (pred_mask * target_mask).sum(dim=(-2, -1))
@@ -217,34 +216,48 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         loss2 = stage2_loss(heatmap_pos, target_gaussian)
 
         with torch.no_grad():
-            # --- DEBUG: Compute mean pixel error for stage 2 localization ---
+            # Compute the predicted coordinates from the heatmap logits for evaluation
             stage2_probs_dbg = torch.sigmoid(heatmap_pos)
             coord_x = torch.arange(PATCH_SIZE, device=device).float().view(1, 1, 1, PATCH_SIZE)
             coord_y = torch.arange(PATCH_SIZE, device=device).float().view(1, 1, PATCH_SIZE, 1)
+
+            # Compute the predicted coordinates as the weighted average of the probabilities
             sp = stage2_probs_dbg.sum(dim=(-2, -1)) + 1e-8
             pred_x = (stage2_probs_dbg * coord_x).sum(dim=(-2, -1)) / sp
             pred_y = (stage2_probs_dbg * coord_y).sum(dim=(-2, -1)) / sp
-            px_error = torch.sqrt((pred_x - local_true_x) ** 2 + (pred_y - local_true_y) ** 2)
+            
+            # Flatten everything to 1D vectors of size (BT * K_pos) so they match
+            pred_x_flat = pred_x.view(-1)
+            pred_y_flat = pred_y.view(-1)
+            true_x_flat = local_true_x.view(-1)
+            true_y_flat = local_true_y.view(-1)
+            
+            px_error = torch.sqrt((pred_x_flat - true_x_flat) ** 2 + (pred_y_flat - true_y_flat) ** 2)
             mean_px_error = px_error.mean().item()
 
-        # --- LOSS DEPTH: Direct supervision from isolated noise ---
-        noise_fft_exp = noise_fft_mag.mean(dim=1, keepdim=True).expand(-1, K, -1, -1).reshape(BT * K, 1, H, W)
-        noise_patches = F.grid_sample(noise_fft_exp, grid, mode='bilinear', padding_mode='border', align_corners=True)
-        target_depth = noise_patches.amax(dim=(-2, -1)).view(BT, K).clamp(0, 1)
+        target_depth = torch.cat([
+            torch.ones(BT, K_pos, device=device),
+            torch.zeros(BT, K_neg, device=device)
+        ], dim=1)
         
         loss_depth = F.binary_cross_entropy_with_logits(depth_logits, target_depth)
 
         total_loss = loss1 + loss2 + loss_depth
         other_loss = (loss_depth.item(), loss1.item(), loss2.item())
+
+        with torch.no_grad():
+            depth_probs = torch.sigmoid(depth_logits)
+            depth_std = depth_probs.std().item()
+            depth_pos_mean = depth_probs[:, :K_pos].mean().item()
+            depth_neg_mean = depth_probs[:, K_pos:].mean().item()
         
         return MirageReturn(
             clean_img=None,
             loss=total_loss, 
-            mask_mean=0.0, 
-            mask_std=0.0, 
             other_loss=other_loss, 
             stage1_acc_val=stage1_acc_val, 
-            other_mean=(mean_px_error, loss_depth.item())
+            other_mean=(mean_px_error, loss_depth.item()),
+            other_depth=(depth_pos_mean, depth_neg_mean, depth_std)
         )
 
     # --- INFERENCE / VALIDATION ONLY ---
@@ -290,8 +303,7 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         img_updated = img_updated.real
 
     return MirageReturn(
-        clean_img=img_updated, loss=None, mask_mean=0.0, mask_std=0.0,
-        other_loss=(None, None, None), stage1_acc_val=0.0, other_mean=(0.0, 0.0)
+        clean_img=img_updated, loss=None, other_loss=(None, None, None), stage1_acc_val=0.0, other_mean=(0.0, 0.0)
     )
 
 def download_imagenet(dest_dir="./data"):
@@ -372,7 +384,7 @@ def train(is_video = False):
     ckpt_path = os.path.join("..", "model", "mirage.safetensors")
     if os.path.exists(ckpt_path):
         ckpt = load_file(ckpt_path)
-        model.load_state_dict(ckpt)
+        model.load_state_dict(ckpt, strict=False)
         print("ckpt loaded")
 
     def return_ddp_model(model):
@@ -411,7 +423,7 @@ def train(is_video = False):
     noop_val_loss = 0
     noop_calc_done = False
     best_val_loss = None
-    ema_std = ema_mean = ema_loss = 0.95
+    ema_loss = 0.95
     accum_grad = 1
 
     if local_rank == 0:
@@ -424,8 +436,6 @@ def train(is_video = False):
             print(f"Epoch: {epoch}")
 
         smoothed_loss = None
-        smoothed_mean = None
-        smoothed_std = None
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
@@ -458,18 +468,17 @@ def train(is_video = False):
 
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
-                smoothed_mean = output.mask_mean
-                smoothed_std = output.mask_std
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
-                smoothed_mean = smoothed_mean * ema_mean + (1 - ema_mean) * output.mask_mean
-                smoothed_std = smoothed_std * ema_std + (1 - ema_std) * output.mask_std
 
         if local_rank == 0:
             stage1_val = output.stage1_acc_val
+            other_mean = output.other_mean
+            other_depth = output.other_depth
             print(
-                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Smoothed Mean: {smoothed_mean:.5f}"
-                f"| Smoothed STD: {smoothed_std:.5f} | Stage1 Acc: {stage1_val:.5f} | Pix Err/Depth: {output.other_mean[0]:.5f}/{output.other_mean[1]:.5f}",
+                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Stage1 Acc: {stage1_val:.5f} |"
+                f" Pix Err/Depth: {other_mean[0]:.5f}/{other_mean[1]:.5f} | "
+                f"Depth Stats: {other_depth[0]:.5f}/{other_depth[1]:.5f}/{other_depth[2]:.5f} | ",
                 flush=True
             )
             loss3_val, loss1_val, loss2_val = output.other_loss

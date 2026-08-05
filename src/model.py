@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 
 class DilatedResBlock(nn.Module):
@@ -60,28 +61,36 @@ class Stage1Net(nn.Module):
 
 class Stage2Net(nn.Module):
     """Lightweight network for local Cartesian patch refinement."""
-    def __init__(self, in_ch=1, base_ch=48):
+    def __init__(self, in_ch=1, base_ch=32):
         super().__init__()
-        self.stem = nn.Sequential(
+        self.net = nn.Sequential(
             nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
             nn.GroupNorm(8, base_ch),
             nn.GELU(),
             DilatedResBlock(base_ch, dilation=1),
             DilatedResBlock(base_ch, dilation=1),
         )
-        # Head 1: Localization heatmap (driven by loss2)
         self.heatmap_head = nn.Conv2d(base_ch, 1, kernel_size=1)
-        # Head 2: Depth/Attenuation scalar (driven by loss3)
+        
+        # takes trunk features and raw stats (go beyond GroupNorm) to predict depth
+        self.trunk_pool = nn.AdaptiveAvgPool2d(1)
         self.depth_head = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Linear(base_ch, 1)
+            nn.Linear(base_ch + 2, 1)
         )
 
     def forward(self, x):
-        feat = self.stem(x)
+        feat = self.net(x)
         heatmap_logits = self.heatmap_head(feat)
-        depth_logits = self.depth_head(feat)
+        
+        raw_stats = torch.stack([
+            x.amax(dim=(-2, -1)),   # Raw max brightness of the patch
+            x.mean(dim=(-2, -1))    # Raw average brightness of the patch
+        ], dim=-1).squeeze(1)       # Shape: (BT*K, 2)
+        
+        pooled_feat = self.trunk_pool(feat).flatten(1)
+        depth_input = torch.cat([pooled_feat, raw_stats], dim=-1)
+        
+        depth_logits = self.depth_head(depth_input)
         return heatmap_logits, depth_logits
 
 class MirageNet(nn.Module):
