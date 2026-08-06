@@ -91,6 +91,13 @@ def extract_apply_moire(gt, moire, device, flow_scale=0.5):
 def render_notch_filter(refined_x, refined_y, depth, image_shape, device, sigma=3.0):
     H, W = image_shape
     BT, K = refined_x.shape
+
+    refined_x = refined_x.view(BT, K, 1, 1)
+    refined_y = refined_y.view(BT, K, 1, 1)
+    depth = depth.view(BT, K, 1, 1)
+
+    if torch.is_tensor(sigma):
+        sigma = sigma.view(BT, K, 1, 1)
     
     v_vals = torch.arange(H, device=device, dtype=torch.float32) - H / 2.0
     u_vals = torch.arange(W, device=device, dtype=torch.float32) - W / 2.0
@@ -100,19 +107,19 @@ def render_notch_filter(refined_x, refined_y, depth, image_shape, device, sigma=
     
     mask = torch.ones(BT, H, W, device=device)
     
-    # step function to apply the notch filter for each predicted (x, y) location
-    def step(mask_k, cx, cy, d):
+    def step(mask_k, cx, cy, d, sig):
         dist2_pos = (u_exp - cx)**2 + (v_exp - cy)**2
         dist2_neg = (u_exp + cx)**2 + (v_exp + cy)**2
         
-        g = torch.exp(-0.5 * dist2_pos / sigma**2) + torch.exp(-0.5 * dist2_neg / sigma**2)
+        g = torch.exp(-0.5 * dist2_pos / sig**2) + torch.exp(-0.5 * dist2_neg / sig**2)
         return mask_k * (1.0 - d * g).clamp(0.0, 1.0)
     
     for k in range(K):
         cx = refined_x[:, k].view(BT, 1, 1)
         cy = refined_y[:, k].view(BT, 1, 1)
         d = depth[:, k].view(BT, 1, 1).clamp(0.1, 1.0)
-        
-        mask = cp.checkpoint(step, mask, cx, cy, d, use_reentrant=False)
+
+        sig = sigma[:, k].view(BT, 1, 1) if torch.is_tensor(sigma) else sigma        
+        mask = cp.checkpoint(step, mask, cx, cy, d, sig, use_reentrant=False)
     
     return mask.unsqueeze(1)

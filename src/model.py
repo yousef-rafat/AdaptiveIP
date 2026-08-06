@@ -75,7 +75,7 @@ class Stage2Net(nn.Module):
         # takes trunk features and raw stats (go beyond GroupNorm) to predict depth
         self.trunk_pool = nn.AdaptiveAvgPool2d(1)
         self.depth_head = nn.Sequential(
-            nn.Linear(base_ch + 2, 1)
+            nn.Linear(base_ch + 2, 2)
         )
 
     def forward(self, x):
@@ -90,8 +90,8 @@ class Stage2Net(nn.Module):
         pooled_feat = self.trunk_pool(feat).flatten(1)
         depth_input = torch.cat([pooled_feat, raw_stats], dim=-1)
         
-        depth_logits = self.depth_head(depth_input)
-        return heatmap_logits, depth_logits
+        depth_logits, sigma_logit = self.depth_head(depth_input).split(1, dim=-1)
+        return heatmap_logits, depth_logits, sigma_logit
 
 class MirageNet(nn.Module):
     def __init__(self, in_ch=3, grid_size=8):

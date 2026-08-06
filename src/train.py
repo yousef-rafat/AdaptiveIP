@@ -109,7 +109,6 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     GLOBAL_MAX = 40.0
 
     LOCALIZATION_SIGMA = 4.0
-    NOTCH_SIGMA = 1.0
     K = 16
     ksize = 31
     
@@ -166,12 +165,18 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         true_block_idx_pos = true_block_idx_1d[:, :K_pos]
 
         with torch.no_grad():
-            # Random negatives, decoupled from Stage 1's predictions
-            rand_scores = torch.rand(BT, GRID_SIZE * GRID_SIZE, device=device)
-            rand_scores.scatter_(1, true_block_idx_1d, -1.0)  # exclude true blocks
-            _, neg_block_idx = torch.topk(rand_scores, K_neg, dim=1)
+            # we sample the highest ranked wrong blocks
+            probs = torch.softmax(stage1_logits, dim=1).clone()
+            probs.scatter_(1, true_block_idx_1d, -1.0)
+            
+            # sample 4 times more than needed for variety
+            _, candidate_indices = torch.topk(probs, K_neg * 4, dim=1)
+            
+            # randomly sample K_neg from that pool
+            rand_idx = torch.randint(0, K_neg * 4, (BT, K_neg), device=device)
+            neg_block_idx = torch.gather(candidate_indices, 1, rand_idx)
 
-        all_crop_indices = torch.cat([true_block_idx_pos, neg_block_idx], dim=1)  # (BT, K)
+        all_crop_indices = torch.cat([true_block_idx_pos, neg_block_idx], dim=1)
     else:
         loss1 = torch.tensor(0.0, device=device)
         stage1_acc_val = 0.0
@@ -203,8 +208,61 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     del fft_mag_exp, moire_fft_mag
 
     # stage 2 forward
-    heatmap_logits, depth_logits = cp.checkpoint(model.stage2, patches, use_reentrant=False)
+    heatmap_logits, depth_logits, sigma_logit = cp.checkpoint(model.stage2, patches, use_reentrant=False)
     depth_logits = depth_logits.view(BT, K)
+    sigma_logit = sigma_logit.view(BT, K)
+        
+    NOTCH_SIGMA = 0.5 + 2.5 * torch.sigmoid(sigma_logit)
+
+    def apply_notches(fft_img, heat_logits, d_logits, c_x, c_y, h_size, w_size, h_h, c_size, dev):
+        b_t = fft_img.shape[0]
+        k_size = d_logits.shape[1]
+        p_size = heat_logits.shape[-1]
+        
+        stage2_probs = torch.sigmoid(heat_logits).view(b_t, k_size, p_size, p_size)
+        
+        coord_x = torch.arange(0, p_size, device=dev).float().view(1, 1, 1, p_size)
+        coord_y = torch.arange(0, p_size, device=dev).float().view(1, 1, p_size, 1)
+        sum_probs = stage2_probs.sum(dim=(-2, -1)).unsqueeze(-1).unsqueeze(-1) + 1e-8
+        
+        local_x = (stage2_probs * coord_x).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
+        local_y = (stage2_probs * coord_y).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
+        
+        refined_x = (c_x - h_h) + local_x - (w_size / 2.0)
+        refined_y = (c_y - h_h) + local_y - (h_size / 2.0)
+
+        depth = torch.sigmoid(d_logits)
+        
+        pixel_space_r = get_dc_mask(h_size, w_size, dev)
+        dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
+
+        fft_img_updated_chunks = []
+        chunk = 4
+        for i in range(0, b_t, chunk):
+            r_mask = render_notch_filter(
+                refined_x[i:i+chunk], 
+                refined_y[i:i+chunk], 
+                depth[i:i+chunk], 
+                (h_size, w_size), dev, 
+                sigma=NOTCH_SIGMA[i:i+chunk]
+            )
+            
+            att_mask = r_mask * (1 - dc_protect) + dc_protect
+            del r_mask
+            
+            mask_chunk = att_mask.expand(-1, c_size, -1, -1)
+            fft_chunk = fft_img[i:i+chunk]
+            fft_img_updated_chunks.append(fft_chunk * mask_chunk)
+            
+        fft_img_updated = torch.cat(fft_img_updated_chunks, dim=0)
+        del fft_img_updated_chunks, fft_img
+
+        img_updated = ifft2(fft_img_updated)
+
+        if torch.is_complex(img_updated):
+            img_updated = img_updated.real
+
+        return img_updated
 
     if call_loss:
         # --- LOSS 2: Localization heatmap ---
@@ -236,14 +294,18 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
             mean_px_error = px_error.mean().item()
 
         target_depth = torch.cat([
-            torch.ones(BT, K_pos, device=device),
-            torch.zeros(BT, K_neg, device=device)
+            torch.full((BT, K_pos), 0.9, device=device),
+            torch.full((BT, K_neg), 0.1, device=device)
         ], dim=1)
         
         loss_depth = F.binary_cross_entropy_with_logits(depth_logits, target_depth)
+        img_updated = apply_notches(moire_fft_img, heatmap_logits, depth_logits, crop_centers_x, crop_centers_y, H, W, half, C, device)
 
-        total_loss = loss1 + loss2 + loss_depth
-        other_loss = (loss_depth.item(), loss1.item(), loss2.item())
+        loss_recon = F.l1_loss(img_updated, clean_batch)
+        
+        RECON_WEIGHT = 10.0
+        total_loss = loss1 + loss2 + loss_depth + (RECON_WEIGHT * loss_recon)
+        other_loss = (loss_depth.item(), loss1.item(), loss2.item(), loss_recon.item())
 
         with torch.no_grad():
             depth_probs = torch.sigmoid(depth_logits)
@@ -260,51 +322,8 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
             other_depth=(depth_pos_mean, depth_neg_mean, depth_std)
         )
 
-    # --- INFERENCE / VALIDATION ONLY ---
-    stage2_probs = torch.sigmoid(heatmap_logits).view(BT, K, PATCH_SIZE, PATCH_SIZE)
-    
-    coord_x = torch.arange(0, PATCH_SIZE, device=device).float().view(1, 1, 1, PATCH_SIZE)
-    coord_y = torch.arange(0, PATCH_SIZE, device=device).float().view(1, 1, PATCH_SIZE, 1)
-    sum_probs = stage2_probs.sum(dim=(-2, -1)).unsqueeze(-1).unsqueeze(-1) + 1e-8
-    
-    local_x = (stage2_probs * coord_x).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
-    local_y = (stage2_probs * coord_y).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
-    
-    refined_x = (crop_centers_x - half) + local_x
-    refined_y = (crop_centers_y - half) + local_y
-
-    refined_x = refined_x - (W / 2.0)
-    refined_y = refined_y - (H / 2.0)
-
-    # use the predicted depth directly here
-    depth = torch.sigmoid(depth_logits)
-    
-    returned_mask = render_notch_filter(refined_x, refined_y, depth, (H, W), device, sigma=NOTCH_SIGMA)
-
-    pixel_space_r = get_dc_mask(H, W, device)
-    dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
-    attentuation_mask = returned_mask * (1 - dc_protect) + dc_protect
-    del returned_mask
-
-    attentuation_mask_expanded = attentuation_mask.expand(-1, C, -1, -1)
-
-    fft_img_updated_chunks = []
-    chunk = 4
-    for i in range(0, BT, chunk):
-        mask_chunk = attentuation_mask_expanded[i:i+chunk]
-        fft_chunk = moire_fft_img[i:i+chunk]
-        fft_img_updated_chunks.append(fft_chunk * mask_chunk)
-    fft_img_updated = torch.cat(fft_img_updated_chunks, dim=0)
-    del fft_img_updated_chunks, attentuation_mask_expanded, moire_fft_img
-
-    img_updated = ifft2(fft_img_updated)
-
-    if torch.is_complex(img_updated):
-        img_updated = img_updated.real
-
-    return MirageReturn(
-        clean_img=img_updated, loss=None, other_loss=(None, None, None), stage1_acc_val=0.0, other_mean=(0.0, 0.0)
-    )
+    img_updated = apply_notches(moire_fft_img, heatmap_logits, depth_logits, crop_centers_x, crop_centers_y, H, W, half, C, device)    
+    return MirageReturn(clean_img=img_updated)
 
 def download_imagenet(dest_dir="./data"):
     dest_dir = os.path.abspath(dest_dir)
@@ -341,9 +360,9 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
     ax[0, 2].imshow(noisy_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
     
     # the ffts
-    ax[1, 0].imshow(cleaned_img_fft_mag[0].squeeze().detach().cpu().numpy(), cmap='gray')
-    ax[1, 1].imshow(original_img_fft_mag[0].squeeze().detach().cpu().numpy(), cmap='gray')
-    ax[1, 2].imshow(noisy_img_fft_mag[0].squeeze().detach().cpu().numpy(), cmap='gray')
+    ax[1, 0].imshow(cleaned_img_fft_mag[0].squeeze().permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
+    ax[1, 1].imshow(original_img_fft_mag[0].squeeze().permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
+    ax[1, 2].imshow(noisy_img_fft_mag[0].squeeze().permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
 
     for row in ax:
         for a in row: 
@@ -451,7 +470,7 @@ def train(is_video = False):
 
         smoothed_loss = None
         smoothed_acc = None
-        smoothed_loss1 = smoothed_loss2 = smoothed_loss3 = None
+        smoothed_loss1 = smoothed_loss2 = smoothed_loss3 = smoothed_loss4 = None
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
@@ -485,13 +504,14 @@ def train(is_video = False):
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
                 smoothed_acc = output.stage1_acc_val
-                smoothed_loss1, smoothed_loss2, smoothed_loss3 = output.other_loss[1], output.other_loss[2], output.other_loss[0]
+                smoothed_loss1, smoothed_loss2, smoothed_loss3, smoothed_loss4 = output.other_loss[1], output.other_loss[2], output.other_loss[0], output.other_loss[3]
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
                 smoothed_acc = smoothed_acc * ema_loss + (1 - ema_loss) * output.stage1_acc_val
                 smoothed_loss1 = smoothed_loss1 * ema_loss + (1 - ema_loss) * output.other_loss[1]
                 smoothed_loss2 = smoothed_loss2 * ema_loss + (1 - ema_loss) * output.other_loss[2]
                 smoothed_loss3 = smoothed_loss3 * ema_loss + (1 - ema_loss) * output.other_loss[0]
+                smoothed_loss4 = smoothed_loss4 * ema_loss + (1 - ema_loss) * output.other_loss[3]
 
         if local_rank == 0:
             other_mean = output.other_mean
@@ -503,7 +523,7 @@ def train(is_video = False):
                 flush=True
             )
             with torch.no_grad():
-                print(f"raw: loss1={smoothed_loss1:.5f} loss2={smoothed_loss2:.5f} loss3={smoothed_loss3:.5f}", flush=True)
+                print(f"raw: loss1={smoothed_loss1:.5f} loss2={smoothed_loss2:.5f} loss3={smoothed_loss3:.5f} loss4={smoothed_loss4:.5f}", flush=True)
 
         scheduler.step()
 
