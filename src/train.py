@@ -142,12 +142,76 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         moire_noise = moire_noise.view(BT, C, H, W).to(device)
         noise_fft_img = fft2(moire_noise)
         noise_mag = torch.log(torch.abs(noise_fft_img) + 1e-8)
-        noise_mag = spectral_residual(ksize, noise_mag).clamp(GLOBAL_MIN, GLOBAL_MAX)
-        noise_fft_mag = (noise_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
-        del noise_mag
+        noise_mag_raw = spectral_residual(ksize, noise_mag)
+        noise_mag_clamped = noise_mag_raw.clamp(GLOBAL_MIN, GLOBAL_MAX)
+        del noise_mag, noise_mag_clamped
 
-        flat_noise_mag = noise_fft_mag.mean(dim=1).view(BT, -1)
-        _, true_topk_indices = torch.topk(flat_noise_mag, K, dim=1)
+        # raw residual for thresholding (un-normalized)
+        res_raw = noise_mag_raw.amax(dim=1)
+        del noise_mag_raw
+        
+        # create a mask to only search one half-plane and exclude DC, JPEG grid, and axes
+        with torch.no_grad():
+            y_coords = torch.arange(H, device=device).view(H, 1).float()
+            x_coords = torch.arange(W, device=device).view(1, W).float()
+            
+            # Wrap-aware DC exclusion (protects all 4 corners)
+            dx = torch.minimum(x_coords, W - x_coords)
+            dy = torch.minimum(y_coords, H - y_coords)
+            dc_excluded = (dx*dx + dy*dy) > (32**2)
+            
+            # Hermitian half-plane:
+            # Keep x > 0 and x < W/2 (all y)
+            # If x == 0 or x == W/2, only keep y <= H/2
+            half_plane_mask = (
+                ((x_coords > 0) & (x_coords < W // 2)) | 
+                (((x_coords == 0) | (x_coords == W // 2)) & (y_coords <= H // 2))
+            )
+            
+            # Exclude a band around the DCT grid (±3 bins) to prevent JPEG leakage
+            gx = torch.minimum(x_coords % 128, 128 - (x_coords % 128))
+            gy = torch.minimum(y_coords % 128, 128 - (y_coords % 128))
+            is_jpeg_artifact = (gx <= 3) | (gy <= 3)
+            
+            # Exclude near-axis low-frequency content
+            near_axis = (dx < 6) | (dy < 6)
+            
+            base_mask = half_plane_mask & dc_excluded & ~is_jpeg_artifact & ~near_axis
+            
+            # Adaptive threshold: 3*MAD, capped at half the strongest candidate
+            med = res_raw.median(dim=(-2, -1), keepdim=True).values
+            mad = (res_raw - med).abs().median(dim=(-2, -1), keepdim=True).values
+            sigma_rob = 1.4826 * mad
+            
+            res_raw_masked = res_raw.clone()
+            res_raw_masked[~base_mask.unsqueeze(0).expand(BT, -1, -1)] = -1e9
+            peak_val = res_raw_masked.amax(dim=(-2, -1), keepdim=True)
+            thr = torch.minimum(med + 3.0 * sigma_rob, 0.5 * peak_val)
+            
+            # Iterative NMS with wrap-aware distance
+            true_topk_indices = torch.zeros(BT, K, dtype=torch.long, device=device)
+            temp_mag = res_raw_masked
+            xx = torch.arange(W, device=device).view(1, 1, W)
+            yy = torch.arange(H, device=device).view(1, H, 1)
+            
+            for k in range(K):
+                val, idx = temp_mag.view(BT, -1).max(dim=1)
+                
+                # Fallback to previous index if below threshold to maintain valid grid blocks
+                if k == 0:
+                    safe_idx = idx
+                else:
+                    safe_idx = torch.where(val >= thr.squeeze(-1).squeeze(-1), idx, true_topk_indices[:, k-1])
+                    
+                true_topk_indices[:, k] = safe_idx
+                
+                x_idx = (safe_idx % W).view(BT, 1, 1)
+                y_idx = (safe_idx // W).view(BT, 1, 1)
+                
+                dxn = torch.minimum(torch.abs(xx - x_idx), W - torch.abs(xx - x_idx))
+                dyn = torch.minimum(torch.abs(yy - y_idx), H - torch.abs(yy - y_idx))
+                suppress_mask = (dxn*dxn + dyn*dyn) < (8**2)
+                temp_mag[suppress_mask] = -1e9
     
         true_y = (true_topk_indices // W).float()
         true_x = (true_topk_indices % W).float()
@@ -208,17 +272,16 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     del fft_mag_exp, moire_fft_mag
 
     # stage 2 forward
-    heatmap_logits, depth_logits, sigma_logit = cp.checkpoint(model.stage2, patches, use_reentrant=False)
+    heatmap_logits, depth_logits = cp.checkpoint(model.stage2, patches, use_reentrant=False)
     depth_logits = depth_logits.view(BT, K)
-    sigma_logit = sigma_logit.view(BT, K)
-        
-    NOTCH_SIGMA = 0.5 + 2.5 * torch.sigmoid(sigma_logit)
+    
 
     def apply_notches(fft_img, heat_logits, d_logits, c_x, c_y, h_size, w_size, h_h, c_size, dev):
         b_t = fft_img.shape[0]
         k_size = d_logits.shape[1]
         p_size = heat_logits.shape[-1]
         
+        NOTCH_SIGMA = torch.full((b_t, k_size), 6.0, device=dev) 
         stage2_probs = torch.sigmoid(heat_logits).view(b_t, k_size, p_size, p_size)
         
         coord_x = torch.arange(0, p_size, device=dev).float().view(1, 1, 1, p_size)
@@ -233,8 +296,13 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
 
         depth = torch.sigmoid(d_logits)
         
-        pixel_space_r = get_dc_mask(h_size, w_size, dev)
-        dc_protect = torch.exp(- (pixel_space_r / 32.0)**2)
+        # self-consistent wrap-aware DC protection
+        y_coords = torch.arange(h_size, device=dev).view(h_size, 1).float()
+        x_coords = torch.arange(w_size, device=dev).view(1, w_size).float()
+        dx = torch.minimum(x_coords, w_size - x_coords)
+        dy = torch.minimum(y_coords, h_size - y_coords)
+        r2 = dx*dx + dy*dy
+        dc_protect = torch.exp(-r2 / (2 * 16.0**2))
 
         fft_img_updated_chunks = []
         chunk = 4
@@ -299,13 +367,9 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         ], dim=1)
         
         loss_depth = F.binary_cross_entropy_with_logits(depth_logits, target_depth)
-        img_updated = apply_notches(moire_fft_img, heatmap_logits, depth_logits, crop_centers_x, crop_centers_y, H, W, half, C, device)
-
-        loss_recon = F.l1_loss(img_updated, clean_batch)
         
-        RECON_WEIGHT = 10.0
-        total_loss = loss1 + loss2 + loss_depth + (RECON_WEIGHT * loss_recon)
-        other_loss = (loss_depth.item(), loss1.item(), loss2.item(), loss_recon.item())
+        total_loss = loss1 + loss2 + loss_depth
+        other_loss = (loss_depth.item(), loss1.item(), loss2.item())
 
         with torch.no_grad():
             depth_probs = torch.sigmoid(depth_logits)
@@ -470,7 +534,7 @@ def train(is_video = False):
 
         smoothed_loss = None
         smoothed_acc = None
-        smoothed_loss1 = smoothed_loss2 = smoothed_loss3 = smoothed_loss4 = None
+        smoothed_loss1 = smoothed_loss2 = smoothed_loss3 = None
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
@@ -504,14 +568,13 @@ def train(is_video = False):
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
                 smoothed_acc = output.stage1_acc_val
-                smoothed_loss1, smoothed_loss2, smoothed_loss3, smoothed_loss4 = output.other_loss[1], output.other_loss[2], output.other_loss[0], output.other_loss[3]
+                smoothed_loss1, smoothed_loss2, smoothed_loss3 = output.other_loss[1], output.other_loss[2], output.other_loss[0]
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
                 smoothed_acc = smoothed_acc * ema_loss + (1 - ema_loss) * output.stage1_acc_val
                 smoothed_loss1 = smoothed_loss1 * ema_loss + (1 - ema_loss) * output.other_loss[1]
                 smoothed_loss2 = smoothed_loss2 * ema_loss + (1 - ema_loss) * output.other_loss[2]
                 smoothed_loss3 = smoothed_loss3 * ema_loss + (1 - ema_loss) * output.other_loss[0]
-                smoothed_loss4 = smoothed_loss4 * ema_loss + (1 - ema_loss) * output.other_loss[3]
 
         if local_rank == 0:
             other_mean = output.other_mean
@@ -523,7 +586,7 @@ def train(is_video = False):
                 flush=True
             )
             with torch.no_grad():
-                print(f"raw: loss1={smoothed_loss1:.5f} loss2={smoothed_loss2:.5f} loss3={smoothed_loss3:.5f} loss4={smoothed_loss4:.5f}", flush=True)
+                print(f"raw: loss1={smoothed_loss1:.5f} loss2={smoothed_loss2:.5f} loss3={smoothed_loss3:.5f}", flush=True)
 
         scheduler.step()
 
