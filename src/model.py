@@ -31,7 +31,7 @@ class DilatedResBlock(nn.Module):
 
 class Stage1Net(nn.Module):
     """Lightweight network for global Cartesian context, outputs block probabilities."""
-    def __init__(self, in_ch=3, base_ch=64, num_layers=6, grid_size=8, bottleneck_ch=16):
+    def __init__(self, in_ch=4, base_ch=64, num_layers=6, grid_size=8, bottleneck_ch=16):
         super().__init__()
         self.grid_size = grid_size
         self.total_blocks = grid_size * grid_size
@@ -85,7 +85,7 @@ class Stage2Net(nn.Module):
         raw_stats = torch.stack([
             x.amax(dim=(-2, -1)),   # Raw max brightness of the patch
             x.mean(dim=(-2, -1))    # Raw average brightness of the patch
-        ], dim=-1).squeeze(1)       # Shape: (BT*K, 2)
+        ], dim=-1).squeeze(1)
         
         pooled_feat = self.trunk_pool(feat).flatten(1)
         depth_input = torch.cat([pooled_feat, raw_stats], dim=-1)
@@ -94,11 +94,10 @@ class Stage2Net(nn.Module):
         return heatmap_logits, depth_logits
 
 class MirageNet(nn.Module):
-    def __init__(self, in_ch=3, grid_size=8):
+    def __init__(self, in_ch=4, grid_size=8):
         super().__init__()
-        # stage1 should be ~600k params, stage2 ~150k params, total ~750k params
+
         self.stage1 = Stage1Net(in_ch=in_ch, base_ch=64, num_layers=6, grid_size=grid_size)
-        
         self.stage2 = Stage2Net(in_ch=1, base_ch=32)
 
         nn.init.zeros_(self.stage1.head.weight)
@@ -109,7 +108,7 @@ class MirageNet(nn.Module):
 
     def forward(self, stage1_input, patches):
         """
-        stage1_input: (B, 3, 16, 16)  <-- Cartesian downsampled FFT
+        stage1_input: (B, 4, 16, 16)  <-- Cartesian downsampled FFT
         patches: (B*K, 1, patch_size, patch_size)
         """
         stage1_logits = self.stage1(stage1_input)

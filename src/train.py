@@ -127,16 +127,11 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         del mag
         return input - mag_blurred
 
-    mag_from_moire = torch.log(torch.abs(moire_fft_img) + 1e-8)
-    spectral_residual_mag = spectral_residual(ksize, mag_from_moire).clamp(GLOBAL_MIN, GLOBAL_MAX)
-    del mag_from_moire
+    mag_c = torch.log(torch.abs(moire_fft_img) + 1e-8)
+    res_c = spectral_residual(ksize, mag_c).clamp(GLOBAL_MIN, GLOBAL_MAX)
+    del mag_c
 
-    moire_fft_mag = (spectral_residual_mag - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
-    del spectral_residual_mag
-
-    # stage 1 with cartesian downsample (max pooling)
-    stage1_input = F.adaptive_max_pool2d(moire_fft_mag, (16, 16))
-    stage1_logits = model.stage1(stage1_input)
+    moire_fft_mag = (res_c - GLOBAL_MIN) / (GLOBAL_MAX - GLOBAL_MIN)
 
     # hard prior: moire cannot live in DC corners, the JPEG grid band, or near the axes
     with torch.no_grad():
@@ -147,8 +142,32 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         pgx = torch.minimum(px % 128, 128 - (px % 128))
         pgy = torch.minimum(py % 128, 128 - (py % 128))
         allowed = ((pdx*pdx + pdy*pdy) > 32**2) & ~((pgx <= 3) | (pgy <= 3)) & ~((pdx < 6) | (pdy < 6))
-        allowed_blocks = F.adaptive_max_pool2d(allowed.float().view(1, 1, H, W), (GRID_SIZE, GRID_SIZE))
-        stage1_logits = stage1_logits + torch.log(allowed_blocks.view(1, -1) + 1e-6)
+        allowed_f = allowed.float().view(1, 1, H, W)
+        # soft per-cell allowed fraction (input cue) + hard block gate (logit penalty)
+        prior_cell = F.adaptive_avg_pool2d(allowed_f, (GRID_SIZE, GRID_SIZE)).expand(BT, -1, -1, -1)
+        allowed_blocks = F.adaptive_max_pool2d(allowed_f, (GRID_SIZE, GRID_SIZE))
+
+    # stage 1 input: 4 cue channels instead of a single max-pooled map
+    rng = GLOBAL_MAX - GLOBAL_MIN
+    res_lum = res_c.amax(dim=1, keepdim=True)
+
+    # channel 1+2: impulse detector + crowding cue (top-2 per block)
+    cells = res_lum.view(BT, 1, GRID_SIZE, BLOCK_SIZE, GRID_SIZE, BLOCK_SIZE)
+    cells = cells.permute(0, 1, 2, 4, 3, 5).reshape(BT, 1, GRID_SIZE, GRID_SIZE, BLOCK_SIZE * BLOCK_SIZE)
+    top2 = cells.topk(2, dim=-1).values
+    cell_max = (top2[..., 0] - GLOBAL_MIN) / rng
+    cell_second = (top2[..., 1] - GLOBAL_MIN) / rng
+
+    # channel 3: chroma dominance (screen moire is colored, content edges are gray)
+    chroma = (res_c.max(dim=1).values - res_c.mean(dim=1)).unsqueeze(1)
+    chroma_cell = F.adaptive_max_pool2d(chroma, (GRID_SIZE, GRID_SIZE)) / rng
+
+    stage1_input = torch.cat([cell_max, cell_second, chroma_cell, prior_cell], dim=1)
+    stage1_logits = model.stage1(stage1_input)
+    del res_c, res_lum
+
+    # blocks fully inside excluded zones can never win
+    stage1_logits = stage1_logits + torch.log(allowed_blocks.view(1, -1) + 1e-6)
 
     if call_loss:
         moire_noise = moire_noise.view(BT, C, H, W).to(device)
