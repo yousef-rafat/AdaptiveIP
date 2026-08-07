@@ -90,7 +90,7 @@ class Stage2Net(nn.Module):
         pooled_feat = self.trunk_pool(feat).flatten(1)
         depth_input = torch.cat([pooled_feat, raw_stats], dim=-1)
         
-        depth_logits = self.depth_head(depth_input).split(1, dim=-1)
+        depth_logits = self.depth_head(depth_input)
         return heatmap_logits, depth_logits
 
 class MirageNet(nn.Module):

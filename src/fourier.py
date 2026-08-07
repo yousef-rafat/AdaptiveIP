@@ -117,7 +117,7 @@ def render_notch_filter(refined_x, refined_y, depth, image_shape, device, sigma=
     for k in range(K):
         cx = refined_x[:, k].view(BT, 1, 1)
         cy = refined_y[:, k].view(BT, 1, 1)
-        d = depth[:, k].view(BT, 1, 1).clamp(0.1, 1.0)
+        d = depth[:, k].view(BT, 1, 1).clamp(0.0, 1.0)
 
         sig = sigma[:, k].view(BT, 1, 1) if torch.is_tensor(sigma) else sigma        
         mask = cp.checkpoint(step, mask, cx, cy, d, sig, use_reentrant=False)

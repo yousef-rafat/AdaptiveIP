@@ -18,7 +18,7 @@ from safetensors.torch import save_file, load_file
 from fourier import fft2, ifft2, extract_apply_moire, render_notch_filter
 
 FFT_SIZE = 1024
-GRID_SIZE = 8
+GRID_SIZE = 16
 BLOCK_SIZE = FFT_SIZE // GRID_SIZE
 PATCH_SIZE = 128 # should be patch_size >= BLOCK_SIZE
 
@@ -109,7 +109,7 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     GLOBAL_MAX = 40.0
 
     LOCALIZATION_SIGMA = 4.0
-    K = 16
+    K = 32
     ksize = 31
     
     B, T, C, H, W = moire_batch.shape
@@ -137,6 +137,18 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     # stage 1 with cartesian downsample (max pooling)
     stage1_input = F.adaptive_max_pool2d(moire_fft_mag, (16, 16))
     stage1_logits = model.stage1(stage1_input)
+
+    # hard prior: moire cannot live in DC corners, the JPEG grid band, or near the axes
+    with torch.no_grad():
+        py = torch.arange(H, device=device).view(H, 1).float()
+        px = torch.arange(W, device=device).view(1, W).float()
+        pdx = torch.minimum(px, W - px)
+        pdy = torch.minimum(py, H - py)
+        pgx = torch.minimum(px % 128, 128 - (px % 128))
+        pgy = torch.minimum(py % 128, 128 - (py % 128))
+        allowed = ((pdx*pdx + pdy*pdy) > 32**2) & ~((pgx <= 3) | (pgy <= 3)) & ~((pdx < 6) | (pdy < 6))
+        allowed_blocks = F.adaptive_max_pool2d(allowed.float().view(1, 1, H, W), (GRID_SIZE, GRID_SIZE))
+        stage1_logits = stage1_logits + torch.log(allowed_blocks.view(1, -1) + 1e-6)
 
     if call_loss:
         moire_noise = moire_noise.view(BT, C, H, W).to(device)
@@ -179,14 +191,17 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
             base_mask = half_plane_mask & dc_excluded & ~is_jpeg_artifact & ~near_axis
             
             # Adaptive threshold: 3*MAD, capped at half the strongest candidate
-            med = res_raw.median(dim=(-2, -1), keepdim=True).values
-            mad = (res_raw - med).abs().median(dim=(-2, -1), keepdim=True).values
+            res_flat = res_raw.view(BT, -1)
+            
+            med = res_flat.median(dim=1, keepdim=True).values
+            mad = (res_flat - med).abs().median(dim=1, keepdim=True).values
             sigma_rob = 1.4826 * mad
             
             res_raw_masked = res_raw.clone()
             res_raw_masked[~base_mask.unsqueeze(0).expand(BT, -1, -1)] = -1e9
-            peak_val = res_raw_masked.amax(dim=(-2, -1), keepdim=True)
-            thr = torch.minimum(med + 3.0 * sigma_rob, 0.5 * peak_val)
+            peak_val = res_raw_masked.view(BT, -1).amax(dim=1, keepdim=True)
+            
+            thr = torch.minimum(med + 3.0 * sigma_rob, 0.5 * peak_val).view(BT, 1, 1)
             
             # Iterative NMS with wrap-aware distance
             true_topk_indices = torch.zeros(BT, K, dtype=torch.long, device=device)
@@ -272,10 +287,17 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
     del fft_mag_exp, moire_fft_mag
 
     # stage 2 forward
-    heatmap_logits, depth_logits = cp.checkpoint(model.stage2, patches, use_reentrant=False)
-    depth_logits = depth_logits.view(BT, K)
-    
+    chunk_size = 64 
+    heatmap_logits_list = []
+    depth_logits_list = []    
+    for i in range(0, patches.shape[0], chunk_size):
+        h, d = cp.checkpoint(model.stage2, patches[i:i+chunk_size], use_reentrant=False)
+        heatmap_logits_list.append(h)
+        depth_logits_list.append(d)
 
+    heatmap_logits = torch.cat(heatmap_logits_list, dim=0)
+    depth_logits = torch.cat(depth_logits_list, dim=0).view(BT, K)
+    
     def apply_notches(fft_img, heat_logits, d_logits, c_x, c_y, h_size, w_size, h_h, c_size, dev):
         b_t = fft_img.shape[0]
         k_size = d_logits.shape[1]
@@ -284,17 +306,18 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
         NOTCH_SIGMA = torch.full((b_t, k_size), 6.0, device=dev) 
         stage2_probs = torch.sigmoid(heat_logits).view(b_t, k_size, p_size, p_size)
         
-        coord_x = torch.arange(0, p_size, device=dev).float().view(1, 1, 1, p_size)
-        coord_y = torch.arange(0, p_size, device=dev).float().view(1, 1, p_size, 1)
-        sum_probs = stage2_probs.sum(dim=(-2, -1)).unsqueeze(-1).unsqueeze(-1) + 1e-8
-        
-        local_x = (stage2_probs * coord_x).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
-        local_y = (stage2_probs * coord_y).sum(dim=(-2, -1)) / sum_probs.squeeze(-1).squeeze(-1)
+        # argmax locks onto the strongest blob instead of the centroid between blobs
+        _, am = stage2_probs.view(b_t, k_size, -1).max(dim=-1)
+        local_x = (am % p_size).float()
+        local_y = (am // p_size).float()
         
         refined_x = (c_x - h_h) + local_x - (w_size / 2.0)
         refined_y = (c_y - h_h) + local_y - (h_size / 2.0)
 
-        depth = torch.sigmoid(d_logits)
+        # hard gate: false positives must not carve content at all
+        # (render_notch_filter must clamp depth min to 0.0 for this to fully switch off)
+        depth_probs = torch.sigmoid(d_logits)
+        depth = depth_probs * (depth_probs > 0.5)
         
         # self-consistent wrap-aware DC protection
         y_coords = torch.arange(h_size, device=dev).view(h_size, 1).float()
@@ -334,32 +357,35 @@ def forward_pass(moire_batch, moire_noise, clean_batch, model, device, call_loss
 
     if call_loss:
         # --- LOSS 2: Localization heatmap ---
-        local_true_x = (true_x[:, :K_pos] - (crop_centers_x[:, :K_pos] - half)).clamp(0, PATCH_SIZE - 1)
-        local_true_y = (true_y[:, :K_pos] - (crop_centers_y[:, :K_pos] - half)).clamp(0, PATCH_SIZE - 1)
-        target_gaussian = get_stage2_targets(local_true_x, local_true_y, PATCH_SIZE, LOCALIZATION_SIGMA, device)
+        # union of gaussians over ALL true spikes inside each pos crop, so two
+        # spikes sharing a block no longer give contradictory single-blob targets
+        target_gaussian = torch.zeros(BT * K_pos, 1, PATCH_SIZE, PATCH_SIZE, device=device)
+        for k in range(K):
+            tx = (true_x[:, k:k+1] - (crop_centers_x[:, :K_pos] - half)).clamp(0, PATCH_SIZE - 1)
+            ty = (true_y[:, k:k+1] - (crop_centers_y[:, :K_pos] - half)).clamp(0, PATCH_SIZE - 1)
+            inside = ((true_x[:, k:k+1] >= crop_centers_x[:, :K_pos] - half) &
+                      (true_x[:, k:k+1] < crop_centers_x[:, :K_pos] + half) &
+                      (true_y[:, k:k+1] >= crop_centers_y[:, :K_pos] - half) &
+                      (true_y[:, k:k+1] < crop_centers_y[:, :K_pos] + half))
+            g = get_stage2_targets(tx, ty, PATCH_SIZE, LOCALIZATION_SIGMA, device)
+            g = torch.where(inside.view(BT * K_pos, 1, 1, 1), g, torch.zeros_like(g))
+            target_gaussian = torch.maximum(target_gaussian, g)
         
         heatmap_pos = heatmap_logits.view(BT, K, 1, PATCH_SIZE, PATCH_SIZE)[:, :K_pos].reshape(BT * K_pos, 1, PATCH_SIZE, PATCH_SIZE)
         loss2 = stage2_loss(heatmap_pos, target_gaussian)
 
         with torch.no_grad():
-            # Compute the predicted coordinates from the heatmap logits for evaluation
+            # predicted coordinates via argmax (locks onto the strongest blob)
             stage2_probs_dbg = torch.sigmoid(heatmap_pos)
-            coord_x = torch.arange(PATCH_SIZE, device=device).float().view(1, 1, 1, PATCH_SIZE)
-            coord_y = torch.arange(PATCH_SIZE, device=device).float().view(1, 1, PATCH_SIZE, 1)
-
-            # Compute the predicted coordinates as the weighted average of the probabilities
-            sp = stage2_probs_dbg.sum(dim=(-2, -1)) + 1e-8
-            pred_x = (stage2_probs_dbg * coord_x).sum(dim=(-2, -1)) / sp
-            pred_y = (stage2_probs_dbg * coord_y).sum(dim=(-2, -1)) / sp
+            _, am_dbg = stage2_probs_dbg.view(BT * K_pos, -1).max(dim=-1)
+            pred_x = (am_dbg % PATCH_SIZE).float()
+            pred_y = (am_dbg // PATCH_SIZE).float()
             
-            # Flatten everything to 1D vectors of size (BT * K_pos) so they match
-            pred_x_flat = pred_x.view(-1)
-            pred_y_flat = pred_y.view(-1)
-            true_x_flat = local_true_x.view(-1)
-            true_y_flat = local_true_y.view(-1)
-            
-            px_error = torch.sqrt((pred_x_flat - true_x_flat) ** 2 + (pred_y_flat - true_y_flat) ** 2)
-            mean_px_error = px_error.mean().item()
+            # error against the NEAREST true spike in each crop
+            all_tx = true_x.unsqueeze(1) - (crop_centers_x[:, :K_pos].unsqueeze(2) - half)
+            all_ty = true_y.unsqueeze(1) - (crop_centers_y[:, :K_pos].unsqueeze(2) - half)
+            d2 = (all_tx - pred_x.view(BT, K_pos, 1))**2 + (all_ty - pred_y.view(BT, K_pos, 1))**2
+            mean_px_error = torch.sqrt(d2.min(dim=2).values).mean().item()
 
         target_depth = torch.cat([
             torch.full((BT, K_pos), 0.9, device=device),
