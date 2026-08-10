@@ -1,4 +1,3 @@
-import torch
 import torch.nn as nn
 
 class DilatedResBlock(nn.Module):
@@ -71,27 +70,11 @@ class Stage2Net(nn.Module):
             DilatedResBlock(base_ch, dilation=1),
         )
         self.heatmap_head = nn.Conv2d(base_ch, 1, kernel_size=1)
-        
-        # takes trunk features and raw stats (go beyond GroupNorm) to predict depth
-        self.trunk_pool = nn.AdaptiveAvgPool2d(1)
-        self.depth_head = nn.Sequential(
-            nn.Linear(base_ch + 2, 1)
-        )
 
     def forward(self, x):
         feat = self.net(x)
         heatmap_logits = self.heatmap_head(feat)
-        
-        raw_stats = torch.stack([
-            x.amax(dim=(-2, -1)),   # Raw max brightness of the patch
-            x.mean(dim=(-2, -1))    # Raw average brightness of the patch
-        ], dim=-1).squeeze(1)
-        
-        pooled_feat = self.trunk_pool(feat).flatten(1)
-        depth_input = torch.cat([pooled_feat, raw_stats], dim=-1)
-        
-        depth_logits = self.depth_head(depth_input)
-        return heatmap_logits, depth_logits
+        return heatmap_logits
 
 class MirageNet(nn.Module):
     def __init__(self, in_ch=4, grid_size=8):
@@ -101,7 +84,7 @@ class MirageNet(nn.Module):
         self.stage2 = Stage2Net(in_ch=1, base_ch=32)
 
         nn.init.zeros_(self.stage1.head.weight)
-        nn.init.zeros_(self.stage1.head.bias)
+        nn.init.constant_(self.stage1.head.bias, -2.5)
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
