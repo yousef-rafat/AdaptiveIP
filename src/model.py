@@ -1,100 +1,83 @@
+import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 class DilatedResBlock(nn.Module):
-    def __init__(self, ch, dilation=1, groups=8, dropout=0.1):
+    def __init__(self, ch, dilation=1):
         super().__init__()
-        g = max(1, next(d for d in range(min(groups, ch), 0, -1) if ch % d == 0))
-        
         self.conv1 = nn.Conv2d(ch, ch, 3, padding=dilation, dilation=dilation, bias=False)
-        self.norm1 = nn.GroupNorm(g, ch)
+        self.norm1 = nn.GroupNorm(8, ch)
         self.act1 = nn.GELU()
-        self.drop1 = nn.Dropout2d(dropout)
-        
-        self.conv2 = nn.Conv2d(ch, ch, 3, padding=1, dilation=1, bias=False)
-        self.norm2 = nn.GroupNorm(g, ch)
+        self.conv2 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
+        self.norm2 = nn.GroupNorm(8, ch)
         self.act2 = nn.GELU()
-        self.drop2 = nn.Dropout2d(dropout)
-        
-    def forward(self, x):
-        res = x
-        x = self.conv1(x)
-        x = self.norm1(x)
-        x = self.act1(x)
-        x = self.drop1(x)
-        
-        x = self.conv2(x)
-        x = self.norm2(x)
-        x = self.drop2(x)
-        
-        return self.act2(x + res)
 
-class Stage1Net(nn.Module):
-    """Lightweight network for global Cartesian context, outputs block probabilities."""
-    def __init__(self, in_ch=4, base_ch=64, num_layers=6, grid_size=8, bottleneck_ch=16):
+    def forward(self, x):
+        r = x
+        x = self.act1(self.norm1(self.conv1(x)))
+        x = self.norm2(self.conv2(x))
+        return self.act2(x + r)
+
+
+class ConvGRUCell(nn.Module):
+    def __init__(self, in_ch, hidden, k=3):
         super().__init__()
-        self.grid_size = grid_size
-        self.total_blocks = grid_size * grid_size
-        
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
-            nn.GroupNorm(8, base_ch),
-            nn.GELU()
+        self.Wz = nn.Conv2d(in_ch, hidden, k, padding=1); self.Uz = nn.Conv2d(hidden, hidden, k, padding=1)
+        self.Wr = nn.Conv2d(in_ch, hidden, k, padding=1); self.Ur = nn.Conv2d(hidden, hidden, k, padding=1)
+        self.Wh = nn.Conv2d(in_ch, hidden, k, padding=1); self.Uh = nn.Conv2d(hidden, hidden, k, padding=1)
+
+    def forward(self, x, h):
+        if h is None:
+            h = torch.zeros(x.shape[0], self.Uz.out_channels, x.shape[2], x.shape[3], device=x.device)
+        z = torch.sigmoid(self.Wz(x) + self.Uz(h))
+        r = torch.sigmoid(self.Wr(x) + self.Ur(h))
+        h_hat = torch.tanh(self.Wh(x) + r * self.Uh(h))
+        return (1 - z) * h + z * h_hat
+
+
+class CoarseGate(nn.Module):
+    """Stage 1 ACROSS time: recurrent coarse gate at 32x32."""
+    def __init__(self, in_ch=3, base=32, hidden=32):
+        super().__init__()
+        self.enc = nn.Sequential(
+            nn.Conv2d(in_ch, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
+            nn.Conv2d(base, hidden, 3, 2, 1), nn.GroupNorm(8, hidden), nn.GELU(),
         )
+        self.cell = ConvGRUCell(hidden, hidden)
+        self.head = nn.Conv2d(hidden, 1, 1)
 
-        dilations = [1, 2, 4, 8, 16, 1]
-        layers = [DilatedResBlock(base_ch, dilation=dilations[i % len(dilations)]) for i in range(num_layers)]
-        self.body = nn.Sequential(*layers)
-        
-        self.bottleneck = nn.Conv2d(base_ch, bottleneck_ch, kernel_size=1)
-        self.downsample = nn.AdaptiveAvgPool2d((grid_size, grid_size))
-        # 1x1 Conv acts as a dynamic, parameter-efficient linear head
-        self.head = nn.Conv2d(bottleneck_ch, 1, kernel_size=1)
+    def forward(self, x64, h=None):
+        h = self.cell(self.enc(x64), h)
+        return torch.sigmoid(self.head(h)), h
 
-    def forward(self, x):
-        x = self.stem(x)
-        x = self.body(x)
-        x = self.bottleneck(x)
-        x = self.downsample(x)
-        logits = self.head(x)
-        return logits.view(x.size(0), self.total_blocks)
 
-class Stage2Net(nn.Module):
-    """Lightweight network for local Cartesian patch refinement."""
-    def __init__(self, in_ch=1, base_ch=32):
+class FineRefiner(nn.Module):
+    """Stage 2 WITHIN frame: residual-guided learned interpolation at 512."""
+    def __init__(self, in_ch=3, base=32):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(in_ch, base_ch, 3, padding=1, bias=False),
-            nn.GroupNorm(8, base_ch),
-            nn.GELU(),
-            DilatedResBlock(base_ch, dilation=1),
-            DilatedResBlock(base_ch, dilation=1),
+            nn.Conv2d(2*in_ch + 1, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
+            nn.Conv2d(base, base, 3, 2, 1), nn.GroupNorm(8, base), nn.GELU(),
+            DilatedResBlock(base, 2),
+            DilatedResBlock(base, 4),
+            nn.Upsample(scale_factor=2, mode="nearest"),
+            nn.Conv2d(base, base//2, 3, 1, 1), nn.GroupNorm(8, base//2), nn.GELU(),
+            nn.Conv2d(base//2, 1, 1),
         )
-        self.heatmap_head = nn.Conv2d(base_ch, 1, kernel_size=1)
 
-    def forward(self, x):
-        feat = self.net(x)
-        heatmap_logits = self.heatmap_head(feat)
-        return heatmap_logits
+    def forward(self, res512, coarse_up):
+        x = torch.cat([res512, coarse_up, res512 * coarse_up], 1)
+        return torch.sigmoid(self.net(x))
+
 
 class MirageNet(nn.Module):
-    def __init__(self, in_ch=4, grid_size=8):
+    """Video-native soft two-stage spectral gate. Image = T=1 (h=None)."""
+    def __init__(self, in_ch=3, base=32, hidden=32):
         super().__init__()
+        self.coarse = CoarseGate(in_ch, base, hidden)
+        self.fine = FineRefiner(in_ch, base)
 
-        self.stage1 = Stage1Net(in_ch=in_ch, base_ch=64, num_layers=6, grid_size=grid_size)
-        self.stage2 = Stage2Net(in_ch=1, base_ch=32)
-
-        nn.init.zeros_(self.stage1.head.weight)
-        nn.init.constant_(self.stage1.head.bias, -2.5)
-
-    def count_parameters(self):
-        return sum(p.numel() for p in self.parameters() if p.requires_grad)
-
-    def forward(self, stage1_input, patches):
-        """
-        stage1_input: (B, 4, 16, 16)  <-- Cartesian downsampled FFT
-        patches: (B*K, 1, patch_size, patch_size)
-        """
-        stage1_logits = self.stage1(stage1_input)
-        stage2_logits = self.stage2(patches)
-        
-        return stage1_logits, stage2_logits
+    def forward(self, res512, h=None):
+        c, h = self.coarse(F.max_pool2d(res512, 8), h)
+        cu = F.interpolate(c, scale_factor=16, mode="bilinear", align_corners=False)
+        return self.fine(res512, cu), c, h
