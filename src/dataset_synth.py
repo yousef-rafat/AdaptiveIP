@@ -212,11 +212,34 @@ class MirageDataset(torch.utils.data.Dataset):
             return [d]
 
         # 1-d file-path list regardless of directories or files
-        self.file_paths = sorted([
-            file_path
-            for d in glob.glob(os.path.join(dir, "*"))
-            for file_path in _handle_dir_or_file(d)
-        ])
+        def get_paths(dir):
+            return sorted([
+                file_path
+                for d in glob.glob(os.path.join(dir, "*"))
+                for file_path in _handle_dir_or_file(d)
+            ])
+
+        
+        #v10000_00000.jpg
+        #v10000_00001.jpg
+        if is_video or (len(self.file_paths) and self.file_paths[0].startswith("v")):
+            clean_path, moire_path = dir
+            moire_paths, clean_paths = get_paths(moire_path), get_paths(clean_path)
+            pairs = [(clean_paths[i], moire_paths[i]) for i in range(len(self.file_paths))]
+            groups, order = {}, []
+            for fp, pr in zip(self.file_paths, pairs):
+                vid = fp.split("v")[1].split("_")[0]
+                if vid not in groups:
+                    groups[vid] = []; order.append(vid)
+                groups[vid].append(pr)
+
+            def frame_key(pr):
+                return int(pr[1].split("_")[-1].split(".")[0])
+
+            # each item = one video: a time-sorted list of (clean, moire) frame pairs
+            self.file_paths = [sorted(groups[v], key=frame_key) for v in order]
+        else:
+            self.file_paths = get_paths(dir)
 
         iterator = iter(self.file_paths)
         self.file_paths = list(zip(iterator, iterator))
@@ -307,83 +330,70 @@ class MirageDataset(torch.utils.data.Dataset):
         turbo_jpeg = self._get_turbo()
         w, h, _, _ = turbo_jpeg.decode_header(clean_bytes)
 
-        def trubo_decode(img_bytes):
+        def turbo_decode(img_bytes):
             return turbo_jpeg.decode(img_bytes, pixel_format=turbojpeg.TJPF_RGB,
                                     flags=TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE)
 
         c_np, n_np = None, None
-        found = False
 
         if w >= self.size and h >= self.size and crop:
             MCU = 16
+            found = False
             saved = self._load_saved_coords(idx)
 
             if saved is not None and len(saved) > 0:
                 x, y = saved[np.random.randint(0, len(saved))]
                 x, y = int(x), int(y)
-                c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
-                n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+                c_np = np.array(turbo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+                n_np = np.array(turbo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
                 found = True
             else:
                 for _ in range(8):
                     x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
                     y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
-                    c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
-                    n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+                    c_np = np.array(turbo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+                    n_np = np.array(turbo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
                     if not _has_enough_moire(n_np, c_np):
                         continue
                     self._save_coord(idx, x, y)
                     found = True
                     break
 
-        if not found:
-            x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
-            y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
-            c_np = np.array(trubo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
-            n_np = np.array(trubo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+            if not found:
+                x = int(torch.randint(0, ((w - self.size) // MCU) + 1, (1,)).item()) * MCU
+                y = int(torch.randint(0, ((h - self.size) // MCU) + 1, (1,)).item()) * MCU
+                c_np = np.array(turbo_decode(turbo_jpeg.crop(clean_bytes, x, y, self.size, self.size)))
+                n_np = np.array(turbo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
+
+        else:
+            c_np = np.array(turbo_decode(clean_bytes))
+            n_np = np.array(turbo_decode(noise_bytes))
 
         return c_np, n_np
         
-    def _load_and_crop_video(self, path, crop=True, dims=None):
-        vid = extract_video_av(path)
-        vid = vid.float()
-
-        T, H, W, _ = vid.shape
-        if T < self.seq_len:
-            logging.warning("Video Sequence is shorted than self.seq_len: " + self.seq_len)  # noqa: LOG015
-            return None
+    def _load_and_crop_video(self, idx):
+        clean_frames, moire_frames = [], []
+        for clean_path, moire_path in self.file_paths[idx]:
+            c, m = self._load_and_crop(clean_path, moire_path, crop=False)
+            clean_frames.append(c); moire_frames.append(m)
+        return torch.stack(clean_frames), torch.stack(moire_frames)
         
-        random_start = np.random.randint(0, T - self.seq_len + 1)
-        vid = vid[random_start: random_start + self.seq_len]
-
-        if H >= self.size and W >= self.size and crop:
-            if dims is None:
-                y = np.random.randint(0, H - self.size + 1)
-                x = np.random.randint(0, W - self.size + 1)
-            else:
-                x, y = dims
-
-            dims = (x, y)
-            vid = vid[:, y : y + self.size, x : x + self.size, :]
-
-        return vid, dims
     
     def handle_data(self, idx, crop=True):
-        p1 = os.path.join(self._cache_dir, f"{idx}_1.jpg")
-        p2 = os.path.join(self._cache_dir, f"{idx}_2.jpg")
-        if not os.path.exists(p1):
-            p1, p2 = self.file_paths[idx]
-        
-        with open(p1, "rb") as f1, open(p2, "rb") as f2:
-            b1 = f1.read()
-            b2 = f2.read()
-
         if self.is_video:
             # TODO
-            img, img2 = self._load_and_crop_video(b1, b2, crop=crop)
+            img, img2 = self._load_and_crop_video(idx)
             if img is None:
                 return None, None
         else:
+            p1 = os.path.join(self._cache_dir, f"{idx}_1.jpg")
+            p2 = os.path.join(self._cache_dir, f"{idx}_2.jpg")
+            if not os.path.exists(p1):
+                p1, p2 = self.file_paths[idx]
+            
+            with open(p1, "rb") as f1, open(p2, "rb") as f2:
+                b1 = f1.read()
+                b2 = f2.read()
             img, img2 = self._load_and_crop(b1, b2, idx, crop=crop)
             img, img2 = np.expand_dims(img, axis=0), np.expand_dims(img2, axis=0)
         return img, img2
