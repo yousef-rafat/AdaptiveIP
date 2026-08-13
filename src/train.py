@@ -13,11 +13,6 @@ from dataset_synth import MirageDataset
 from safetensors.torch import save_file, load_file
 from fourier import fft2, ifft2, extract_apply_moire
 
-FFT_SIZE = 1024
-GRID_SIZE = 16
-BLOCK_SIZE = FFT_SIZE // GRID_SIZE
-PATCH_SIZE = 128 # should be patch_size >= BLOCK_SIZE
-
 @dataclass
 class MirageReturn:
     clean_img: torch.Tensor
@@ -229,10 +224,15 @@ def train():
 
     dist.init_process_group(backend="nccl", world_size=world_size, rank=local_rank)
 
-    data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
-    val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
+    data_path = (
+        "/kaggle/input/datasets/yousefr/vid-moire-iphone/train/target", "/kaggle/input/datasets/yousefr/vid-moire-iphone/train/source"
+    )
 
-    model = StreamingMirageNet(grid_size=GRID_SIZE)
+    val_path = (
+        "/kaggle/input/datasets/yousefr/vid-moire-iphone/test/target", "/kaggle/input/datasets/yousefr/vid-moire-iphone/test/source"
+    )
+
+    model = StreamingMirageNet()
 
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)

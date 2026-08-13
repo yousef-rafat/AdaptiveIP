@@ -1,10 +1,8 @@
-import av
 import os
 import cv2
 import glob
 import torch
 import shutil
-import logging
 import turbojpeg
 import numpy as np
 from numba import prange, njit
@@ -12,16 +10,6 @@ import torch.distributed as dist
 from concurrent.futures import ThreadPoolExecutor
 from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
 
-def extract_video_av(path):
-    container = av.open(path)
-    vid = container.streams.video[0]
-
-    frames = []
-    for frame in container.decode(vid):
-        frames.append(frame.to_ndarray(format="rgb24"))
-
-    container.close()
-    return np.stack(frames)
 
 @njit(parallel=True, cache=True)
 def rgb_to_gray_fast_int(rgb_img):
@@ -219,23 +207,30 @@ class MirageDataset(torch.utils.data.Dataset):
                 for file_path in _handle_dir_or_file(d)
             ])
 
-        
+
         #v10000_00000.jpg
         #v10000_00001.jpg
         if is_video:
             clean_path, moire_path = dir
             moire_paths, clean_paths = get_paths(moire_path), get_paths(clean_path)
-            pairs = [(clean_paths[i], moire_paths[i]) for i in range(len(moire_paths))]
-            vid_ids = [fp.split("v")[1].split("_")[0] for fp in moire_paths]
+            pairs = list(zip(clean_paths, moire_paths))
+            
             groups, order = {}, []
-            for fp, pr in zip(vid_ids, pairs):
-                vid = fp.split("v")[1].split("_")[0]
+            for clean_p, moire_p in pairs:
+                fname = os.path.basename(moire_p)  # e.g. "v10000_00000.jpg"                
+                # "v10000_00000.jpg" -> "10000"
+                vid = fname.split("v")[-1].split("_")[0]
+                
                 if vid not in groups:
-                    groups[vid] = []; order.append(vid)
-                groups[vid].append(pr)
+                    groups[vid] = []
+                    order.append(vid)
+                groups[vid].append((clean_p, moire_p))
 
-            def frame_key(pr):
-                return int(pr[1].split("_")[-1].split(".")[0])
+            def frame_key(pair):
+                fname = os.path.basename(pair[1])
+                # Extract frame number: "v10000_00000.jpg" -> 00000
+                frame_num_str = fname.split("_")[-1].split(".")[0]
+                return int(frame_num_str)
 
             # each item = one video: a time-sorted list of (clean, moire) frame pairs
             self.file_paths = [sorted(groups[v], key=frame_key) for v in order]
@@ -327,8 +322,14 @@ class MirageDataset(torch.utils.data.Dataset):
             self._turbo = turbojpeg.TurboJPEG()
         return self._turbo
 
-    def _load_and_crop(self, clean_bytes, noise_bytes, idx, crop=True):
+    def _load_and_crop(self, clean_bytes, noise_bytes, idx=None, crop=True):
         turbo_jpeg = self._get_turbo()
+
+        if isinstance(clean_bytes, str):
+            with open(clean_bytes, "rb") as f1, open(noise_bytes, "rb") as f2:
+                clean_bytes = f1.read()
+                noise_bytes = f2.read()
+
         w, h, _, _ = turbo_jpeg.decode_header(clean_bytes)
 
         def turbo_decode(img_bytes):
@@ -371,14 +372,16 @@ class MirageDataset(torch.utils.data.Dataset):
             n_np = np.array(turbo_decode(noise_bytes))
 
         return c_np, n_np
-        
+
     def _load_and_crop_video(self, idx):
+        # -> [(clean, moire), ...]
+        frames = list(self.file_paths[idx][0])
+    
         clean_frames, moire_frames = [], []
-        for clean_path, moire_path in self.file_paths[idx]:
+        for clean_path, moire_path in frames:
             c, m = self._load_and_crop(clean_path, moire_path, crop=False)
-            clean_frames.append(c); moire_frames.append(m)
+            clean_frames.append(torch.from_numpy(c)); moire_frames.append(torch.from_numpy(m))
         return torch.stack(clean_frames), torch.stack(moire_frames)
-        
     
     def handle_data(self, idx, crop=True):
         if self.is_video:
@@ -406,8 +409,12 @@ class MirageDataset(torch.utils.data.Dataset):
         if img is None:
             return None, None
 
-        img = torch.from_numpy(img).permute(0, 3, 1, 2)
-        noise = torch.from_numpy(noise).permute(0, 3, 1, 2)
+        if not isinstance(img, torch.Tensor):
+            img = torch.from_numpy(img)
+            noise = torch.from_numpy(noise)
+
+        img = img.permute(0, 3, 1, 2)
+        noise = noise.permute(0, 3, 1, 2)
         
         if self.agument:  # noqa: SIM102
             # horizontal flip
