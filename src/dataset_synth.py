@@ -222,12 +222,13 @@ class MirageDataset(torch.utils.data.Dataset):
         
         #v10000_00000.jpg
         #v10000_00001.jpg
-        if is_video or (len(self.file_paths) and self.file_paths[0].startswith("v")):
+        if is_video:
             clean_path, moire_path = dir
             moire_paths, clean_paths = get_paths(moire_path), get_paths(clean_path)
-            pairs = [(clean_paths[i], moire_paths[i]) for i in range(len(self.file_paths))]
+            pairs = [(clean_paths[i], moire_paths[i]) for i in range(len(moire_paths))]
+            vid_ids = [fp.split("v")[1].split("_")[0] for fp in moire_paths]
             groups, order = {}, []
-            for fp, pr in zip(self.file_paths, pairs):
+            for fp, pr in zip(vid_ids, pairs):
                 vid = fp.split("v")[1].split("_")[0]
                 if vid not in groups:
                     groups[vid] = []; order.append(vid)

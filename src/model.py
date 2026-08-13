@@ -69,6 +69,32 @@ class FineRefiner(nn.Module):
         x = torch.cat([res512, coarse_up, res512 * coarse_up], 1)
         return torch.sigmoid(self.net(x))
 
+class DeltaUpdater(nn.Module):
+    """Tiny net: predicts a sparse gate delta for P-frames from cheap features.
+
+    input: z (3) + g_prev (1) + res_norm (3) = 7 -> (delta, mask)
+    """
+    def __init__(self, in_ch=3, base=16):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(2 * in_ch + 1, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
+            nn.Conv2d(base, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
+            nn.Conv2d(base, 2, 1),                      # delta, mask logit
+        )
+
+    def forward(self, z, g_prev, res_norm):
+        out = self.net(torch.cat([z, g_prev, res_norm], 1))
+        return out[:, :1], torch.sigmoid(out[:, 1:])    # delta, M
+
+class RefreshGate(nn.Module):
+    def __init__(self, in_ch=3, hid=8):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, hid, 3, 2, 1), nn.GELU(),
+            nn.Conv2d(hid, hid, 3, 2, 1), nn.GELU(),
+            nn.AdaptiveAvgPool2d(4), nn.Flatten(), nn.Linear(hid*16, 1))
+    def forward(self, z): 
+        return torch.sigmoid(self.net(z)).view(-1, 1, 1, 1)
 
 class MirageNet(nn.Module):
     """Video-native soft two-stage spectral gate. Image = T=1 (h=None)."""
@@ -81,3 +107,56 @@ class MirageNet(nn.Module):
         c, h = self.coarse(F.max_pool2d(res512, 8), h)
         cu = F.interpolate(c, scale_factor=16, mode="bilinear", align_corners=False)
         return self.fine(res512, cu), c, h
+
+class StreamingMirageNet(nn.Module):
+    """Option 3: I-frames run the core, P-frames run the tiny updater.
+
+    Caches h, g_prev, mag_prev between single-frame calls.
+    """
+    def __init__(self, tau=0.5):
+        super().__init__()
+        self.core = MirageNet()
+        self.gate = RefreshGate()
+        self.updater = DeltaUpdater()
+        self.tau = tau
+        self.reset()
+
+    def reset(self):
+        self.h = None
+        self.g_prev = None
+        self.mag_prev = None
+
+    def step(self, res_norm, mag):
+        B = res_norm.shape[0]
+        z = (mag - self.mag_prev).abs() if self.mag_prev is not None else mag
+        first = self.g_prev is None
+
+        if first:
+            r = torch.ones(B, 1, 1, 1, device=mag.device)
+            refresh = True
+        else:
+            r = self.gate(z)
+            refresh = bool((r > self.tau).any())
+
+        # teacher (full CNN): always in training, only on refresh at inference
+        if self.training or refresh or first:
+            g_hat, _, h_new = self.core(F.max_pool2d(res_norm, 2), self.h)
+            self.h = h_new.detach()
+        else:
+            g_hat = None
+
+        if first:
+            g = g_hat
+        elif self.training:
+            delta, M = self.updater(z, self.g_prev, res_norm)
+            g = torch.clamp(self.g_prev + M * delta, 0.0, 1.0)
+        else:
+            if refresh:
+                g = g_hat
+            else:
+                delta, M = self.updater(z, self.g_prev, res_norm)
+                g = torch.clamp(self.g_prev + M * delta, 0.0, 1.0)
+
+        self.g_prev = g.detach()
+        self.mag_prev = mag.detach()
+        return g, r, (g_hat.detach() if g_hat is not None else None)

@@ -32,38 +32,7 @@ def spectral_residual(ksize, x):
     mag = F.pad(x, (pad, pad, pad, pad), mode="circular")
     return x - F.avg_pool2d(mag, kernel_size=ksize, stride=1, padding=0)
 
-
-def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True):
-    KSIZE = 31
-    DEPTH = 0.95
-
-    if noisy_batch.dim() == 5:
-        BT = noisy_batch.shape[0] * noisy_batch.shape[1]
-        C, H, W = noisy_batch.shape[2:]
-        noisy_batch = noisy_batch.view(BT, C, H, W)
-        if clean_batch is not None:
-            clean_batch = clean_batch.view(BT, C, H, W)
-    else:
-        BT, C, H, W = noisy_batch.shape
-
-    noisy_batch = noisy_batch.to(device)
-    if clean_batch is not None:
-        clean_batch = clean_batch.to(device)
-
-    # spectral residual of the noisy image
-    noisy_fft = fft2(noisy_batch)
-    mag = torch.log(torch.abs(noisy_fft) + 1e-8)
-    res = spectral_residual(KSIZE, mag)
-
-    # per-sample normalization of the spectral residual
-    with torch.no_grad():
-        med = res.median(dim=-1).values.median(dim=-1).values.view(BT, C, 1, 1)
-        mad = (res - med).abs().median(dim=-1).values.median(dim=-1).values.view(BT, C, 1, 1)
-    res_norm = ((res - med) / (1.4826 * mad + 1e-6)).clamp(-6, 12) / 12.0
-
-    res512 = F.max_pool2d(res_norm, 2)
-    coarse, fine = model(res512)
-
+def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
     # upsample the fine map to the original image size
     g = F.interpolate(fine, size=(H, W), mode="bilinear", align_corners=False)
 
@@ -72,7 +41,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True):
     vx = (W - torch.arange(W, device=device)) % W
     g = torch.maximum(g, g[:, :, vy][:, :, :, vx])
 
-    # to never touch DC / axes / JPEG grid 
+    # to never touch DC / axes / JPEG grid
     with torch.no_grad():
         py = torch.arange(H, device=device).view(H, 1).float()
         px = torch.arange(W, device=device).view(1, W).float()
@@ -90,15 +59,102 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True):
     g = g * allowed
     att = (1.0 - DEPTH * g) * (1 - dc_protect) + dc_protect
 
-    cleaned = ifft2(noisy_fft * att.expand(-1, C, -1, -1))
+    cleaned = ifft2(noisy_fft * att.expand(-1, noisy_fft.shape[1], -1, -1))
     if torch.is_complex(cleaned):
         cleaned = cleaned.real
     cleaned = cleaned.clamp(0, 1)
+    return cleaned
+
+def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
+                 lam=1e-3, beta=0.5, teacher_prob=0.0):
+    KSIZE = 31
+    DEPTH = 0.95
+
+    if noisy_batch.dim() == 4:
+        noisy_batch = noisy_batch.unsqueeze(1)
+        if clean_batch is not None:
+            clean_batch = clean_batch.unsqueeze(1)
+    B, T, C, H, W = noisy_batch.shape
+
+    noisy_batch = noisy_batch.to(device)
+    if clean_batch is not None:
+        clean_batch = clean_batch.to(device)
+
+    # rolling state, carried across the whole video (no chunk resets),
+    # so the model learns the exact P-transitions it will see at inference
+    g_own_prev = None      # the model's own previous (blended) gate
+    g_teach_prev = None    # the teacher's previous gate
+    mag_prev = None
+    h = None
+
+    recon = recon_hat = dist = budget = 0.0
+    cleaned_frames = []
+    coarse_last = None
+
+    for t in range(T):
+        frame = noisy_batch[:, t]
+
+        # spectral residual of the noisy image
+        noisy_fft = fft2(frame)
+        mag = torch.log(torch.abs(noisy_fft) + 1e-8)
+        res = spectral_residual(KSIZE, mag)
+
+        # per-sample normalization of the spectral residual
+        with torch.no_grad():
+            med = res.median(-1).values.median(-1).values.view(B, C, 1, 1)
+            mad = (res - med).abs().median(-1).values.median(-1).values.view(B, C, 1, 1)
+        res_norm = ((res - med) / (1.4826 * mad + 1e-6)).clamp(-6, 12) / 12.0
+        res512 = F.max_pool2d(res_norm, 2)
+
+        # I-frame teacher for this frame (also carries the recurrent state h)
+        g_hat, coarse_last, h = model.core(res512, h)
+
+        if g_own_prev is None:
+            # first frame is always an I-frame
+            r = torch.ones(B, 1, 1, 1, device=device)
+            g = g_hat
+        else:
+            # cheap change detector
+            z = torch.abs(mag - mag_prev)
+            z512 = F.max_pool2d(z, 2)
+            r = model.gate(z)
+
+            # scheduled sampling: with prob teacher_prob feed the updater the perfect
+            # teacher state (stable early), else its OWN previous output (matches
+            # inference, fixes exposure bias). anneal teacher_prob 1 -> 0 over training.
+            use_teacher = (torch.rand(B, 1, 1, 1, device=device) < teacher_prob)
+            g_prev = torch.where(use_teacher, g_teach_prev, g_own_prev)
+
+            # P-frame updater: sparse residual correction of the cached gate
+            delta, M = model.updater(z512, g_prev, res512)
+            g_upd = torch.clamp(g_prev + M * delta, 0.0, 1.0)
+
+            # soft blend in training (hard switch at inference); dist below keeps the
+            # two branches agreeing so the soft/hard gap stays small
+            g = r * g_hat + (1 - r) * g_upd
+
+        cleaned = apply_gate(noisy_fft, g, H, W, device, DEPTH)
+        cleaned_frames.append(cleaned)
+
+        if call_loss:
+            recon = recon + F.l1_loss(cleaned, clean_batch[:, t])
+            recon_hat = recon_hat + F.l1_loss(
+                apply_gate(noisy_fft, g_hat, H, W, device, DEPTH), clean_batch[:, t])
+            budget = budget + r.mean()
+            if g_own_prev is not None:
+                dist = dist + F.mse_loss(g_upd, g_hat.detach())
+
+        # advance BOTH caches so the next frame can choose teacher vs own
+        g_own_prev = g.detach()
+        g_teach_prev = g_hat.detach()
+        mag_prev = mag.detach()
+
+    cleaned = torch.stack(cleaned_frames, dim=1)
 
     if call_loss:
-        loss = F.l1_loss(cleaned, clean_batch)
-        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse)
-    return MirageReturn(clean_img=cleaned, coarse_map=coarse)
+        loss = (recon + recon_hat + lam * budget + beta * dist) / T
+        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse_last)
+    return MirageReturn(clean_img=cleaned, coarse_map=coarse_last)
 
 def download_imagenet(dest_dir="./data"):
     dest_dir = os.path.abspath(dest_dir)
