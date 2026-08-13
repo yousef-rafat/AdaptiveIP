@@ -83,6 +83,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
 
     recon = recon_hat = dist = budget = 0.0
     cleaned_frames = []
+    gates_list = []
     coarse_last = None
 
     for t in range(T):
@@ -103,16 +104,18 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
         # I-frame teacher for this frame (also carries the recurrent state h)
         g_hat, coarse_last, h = model.core(res512, h)
 
+        # cheap change detector (would matter for Frame > 1)
+        # only added here for ddp
+        z = torch.abs(mag - mag_prev) if mag_prev is not None else torch.zeros_like(mag)
+        z512 = F.max_pool2d(z, 2)
+        r = model.gate(z)
+
         if g_own_prev is None:
             # first frame is always an I-frame
+            _ = model.updater(z512, g_hat, res512)
             r = torch.ones(B, 1, 1, 1, device=device)
             g = g_hat
         else:
-            # cheap change detector
-            z = torch.abs(mag - mag_prev)
-            z512 = F.max_pool2d(z, 2)
-            r = model.gate(z)
-
             # scheduled sampling: with prob teacher_prob feed the updater the perfect
             # teacher state (stable early), else its OWN previous output (matches
             # inference, fixes exposure bias). anneal teacher_prob 1 -> 0 over training.
@@ -127,6 +130,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
             # two branches agreeing so the soft/hard gap stays small
             g = r * g_hat + (1 - r) * g_upd
 
+        gates_list.append(g.mean().item())
         cleaned = apply_gate(noisy_fft, g, H, W, device, DEPTH)
         cleaned_frames.append(cleaned)
 
@@ -149,8 +153,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
         loss = (recon + recon_hat + lam * budget + beta * dist) / T
         with torch.no_grad():
             avg_r = budget / T
-            avg_g = torch.stack([apply_gate(noisy_fft, g, H, W, device, DEPTH) 
-                                 for g in cleaned_frames]).mean()
+            avg_g = sum(gates_list) / len(gates_list)
             psnr = -10 * torch.log10(((cleaned - clean_batch) ** 2).mean()).item()
             stats = {
                 'recon': (recon / T).item(),
@@ -178,14 +181,14 @@ def plot_final_results(cleaned_img, original_img, noisy_img):
     noisy_img_fft_mag = torch.log(torch.abs(fft2(noisy_img)) + 1e-8)
 
     # the images
-    ax[0, 0].imshow(cleaned_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
-    ax[0, 1].imshow(original_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
-    ax[0, 2].imshow(noisy_img[0].squeeze().permute(1, 2, 0).detach().cpu().numpy())
-    
-    # the ffts
-    ax[1, 0].imshow(cleaned_img_fft_mag[0].squeeze().permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
-    ax[1, 1].imshow(original_img_fft_mag[0].squeeze().permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
-    ax[1, 2].imshow(noisy_img_fft_mag[0].squeeze().permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
+    ax[0, 0].imshow(cleaned_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
+    ax[0, 1].imshow(original_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
+    ax[0, 2].imshow(noisy_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
+
+    # the ffts    
+    ax[1, 0].imshow(cleaned_img_fft_mag[0, 0].permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
+    ax[1, 1].imshow(original_img_fft_mag[0, 0].permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
+    ax[1, 2].imshow(noisy_img_fft_mag[0, 0].permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
 
     for row in ax:
         for a in row: 
@@ -270,8 +273,8 @@ def train():
     val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False, seed=42)
 
     dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
-    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 32, sampler=train_sampler)
-    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 16, sampler=val_sampler, generator=generator)
+    dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 1, sampler=train_sampler)
+    val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 1, sampler=val_sampler, generator=generator)
 
     num_epochs = 30
     optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=1e-3))

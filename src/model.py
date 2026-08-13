@@ -98,7 +98,7 @@ class RefreshGate(nn.Module):
 
 class MirageNet(nn.Module):
     """Video-native soft two-stage spectral gate. Image = T=1 (h=None)."""
-    def __init__(self, in_ch=3, base=32, hidden=32):
+    def __init__(self, in_ch=3, base=64, hidden=64):
         super().__init__()
         self.coarse = CoarseGate(in_ch, base, hidden)
         self.fine = FineRefiner(in_ch, base)
