@@ -385,7 +385,6 @@ class MirageDataset(torch.utils.data.Dataset):
     
     def handle_data(self, idx, crop=True):
         if self.is_video:
-            # TODO
             img, img2 = self._load_and_crop_video(idx)
             if img is None:
                 return None, None
