@@ -2,15 +2,13 @@ import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import torch
-import tarfile
-import urllib.request
 from soap import SOAP
-from model import MirageNet
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
 import torch.distributed as dist
 from dataclasses import dataclass
 from contextlib import nullcontext
+from model import StreamingMirageNet
 from dataset_synth import MirageDataset
 from safetensors.torch import save_file, load_file
 from fourier import fft2, ifft2, extract_apply_moire
@@ -25,6 +23,7 @@ class MirageReturn:
     clean_img: torch.Tensor
     loss: torch.Tensor = None
     coarse_map: torch.Tensor = None   # interpretability figure for the paper
+    stats: dict = None
 
 
 def spectral_residual(ksize, x):
@@ -144,7 +143,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
             if g_own_prev is not None:
                 dist = dist + F.mse_loss(g_upd, g_hat.detach())
 
-        # advance BOTH caches so the next frame can choose teacher vs own
+        # advance both caches so the next frame can choose teacher vs own
         g_own_prev = g.detach()
         g_teach_prev = g_hat.detach()
         mag_prev = mag.detach()
@@ -153,25 +152,23 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
 
     if call_loss:
         loss = (recon + recon_hat + lam * budget + beta * dist) / T
-        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse_last)
+        with torch.no_grad():
+            avg_r = budget / T
+            avg_g = torch.stack([apply_gate(noisy_fft, g, H, W, device, DEPTH) 
+                                 for g in cleaned_frames]).mean()
+            psnr = -10 * torch.log10(((cleaned - clean_batch) ** 2).mean()).item()
+            stats = {
+                'recon': (recon / T).item(),
+                'recon_hat': (recon_hat / T).item(),
+                'budget': (budget / T).item(),
+                'dist': (dist / T).item(),
+                'avg_r': avg_r.item(),
+                'avg_g': avg_g.item(),
+                'psnr': psnr,
+                'teacher_prob': teacher_prob,
+            }
+        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse_last, stats=stats)
     return MirageReturn(clean_img=cleaned, coarse_map=coarse_last)
-
-def download_imagenet(dest_dir="./data"):
-    dest_dir = os.path.abspath(dest_dir)
-    os.makedirs(dest_dir, exist_ok=True)
-    url = "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz"
-    target_path = os.path.join(dest_dir, "imagenette2-320.tgz")
-    extracted_path = os.path.join(dest_dir, "imagenette2-320")
-    
-    if not os.path.exists(extracted_path):
-        urllib.request.urlretrieve(url, target_path)
-        with tarfile.open(target_path, "r:gz") as tar:
-            tar.extractall(path=dest_dir)
-        # Clean up compressed tgz file
-        os.remove(target_path)
-        print("Dataset downloaded and extracted successfully.")
-        
-    return os.path.join(extracted_path, "train")
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
     _, ax = plt.subplots(2, 3, figsize=(18, 12))
@@ -225,19 +222,17 @@ def split_decay(model, weight_decay, lr=1e-3):
     ]
     return groups
 
-def train(is_video = False):
+def train():
 
     world_size = int(os.environ["WORLD_SIZE"])
     local_rank = int(os.environ["LOCAL_RANK"])
 
     dist.init_process_group(backend="nccl", world_size=world_size, rank=local_rank)
 
-    # TODO: Figure data path for video
-    if not is_video:
-        data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
-        val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
+    data_path = "./datasets/soumikrakshit/uhdm-dataset/train/train"
+    val_path = "./datasets/soumikrakshit/uhdm-dataset/test/test"
 
-    model = MirageNet(grid_size=GRID_SIZE)
+    model = StreamingMirageNet(grid_size=GRID_SIZE)
 
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
@@ -264,8 +259,8 @@ def train(is_video = False):
 
     model = return_ddp_model(model)
 
-    dataset = MirageDataset(data_path, size=1024, is_video=is_video, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
-    val_dataset = MirageDataset(val_path, size=1024, is_video=is_video, ram_cache_gigs=0.0, world_size=world_size, local_rank=local_rank, agument=False)
+    dataset = MirageDataset(data_path, size=1024, is_video=True, ram_cache_gigs = 13.0, world_size=world_size, local_rank=local_rank, agument=True)
+    val_dataset = MirageDataset(val_path, size=1024, is_video=True, ram_cache_gigs=0.0, world_size=world_size, local_rank=local_rank, agument=False)
 
     # determinisim for val dataset
     generator = torch.Generator()
@@ -294,14 +289,12 @@ def train(is_video = False):
         print("started training")
         print(f"model size: {model.module.count_parameters()}")
 
-    start_epoch = 5
-    for epoch in range(start_epoch, num_epochs + 1 + start_epoch):
+    for epoch in range(1, num_epochs + 1):
         if local_rank == 0:
             print(f"Epoch: {epoch}")
 
         smoothed_loss = None
-        smoothed_acc = None
-        smoothed_loss1 = smoothed_loss2 = smoothed_loss3 = None
+        smoothed_stats = None
         optimizer.zero_grad()
 
         train_sampler.set_epoch(epoch)
@@ -318,9 +311,12 @@ def train(is_video = False):
             # details, high-level frequencies that confuses the model in training
             # solution is to create an image of img = gt + extracted_noise
             with torch.no_grad():
-                noisy_img, moire_noise = extract_apply_moire(clean_img, noisy_img, device)
+                noisy_img, _ = extract_apply_moire(clean_img, noisy_img, device)
 
-            output = forward_pass(noisy_img.to(dtype), moire_noise, model.module, device, call_loss=True, is_video=is_video)
+            total_steps = 5 * len(dataset) # five epochs
+            current_step = (epoch - 1) * len(dataset) + i
+            teacher_prob = max(0.0, 1.0 - current_step / total_steps)
+            output = forward_pass(noisy_img.to(dtype), clean_img, model.module, device, call_loss=True, teacher_prob=teacher_prob)
             loss = output.loss
 
             loss /= accum_grad
@@ -334,26 +330,21 @@ def train(is_video = False):
 
             if smoothed_loss is None:
                 smoothed_loss = loss.detach().item() * accum_grad
-                smoothed_acc = output.stage1_acc_val
-                smoothed_loss1, smoothed_loss2, smoothed_loss3 = output.other_loss[1], output.other_loss[2], output.other_loss[0]
+                smoothed_stats = {k: v for k, v in output.stats.items()}
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
-                smoothed_acc = smoothed_acc * ema_loss + (1 - ema_loss) * output.stage1_acc_val
-                smoothed_loss1 = smoothed_loss1 * ema_loss + (1 - ema_loss) * output.other_loss[1]
-                smoothed_loss2 = smoothed_loss2 * ema_loss + (1 - ema_loss) * output.other_loss[2]
-                smoothed_loss3 = smoothed_loss3 * ema_loss + (1 - ema_loss) * output.other_loss[0]
+                for k in smoothed_stats:
+                    smoothed_stats[k] = smoothed_stats[k] * ema_loss + (1 - ema_loss) * output.stats[k]
 
         if local_rank == 0:
-            other_mean = output.other_mean
-            other_depth = output.other_depth
             print(
-                f"Epoch {epoch} Complete | Smoothed Loss: {smoothed_loss:.5f} | Stage1 IoU: {smoothed_acc:.5f} | "
-                f"Pix Err/Pred Blocks: {other_mean[0]:.5f}/{other_mean[1]:.5f} | "
-                f"Stage1 Stats pred/true/peaks: {other_depth[0]:.5f}/{other_depth[1]:.5f}/{other_depth[2]:.5f} | ",
+                f"Epoch {epoch} | Loss: {smoothed_loss:.5f} | "
+                f"recon: {smoothed_stats['recon']:.5f} | recon_hat: {smoothed_stats['recon_hat']:.5f} | "
+                f"budget: {smoothed_stats['budget']:.5f} | dist: {smoothed_stats['dist']:.5f} | "
+                f"avg_r: {smoothed_stats['avg_r']:.3f} | avg_g: {smoothed_stats['avg_g']:.3f} | "
+                f"PSNR: {smoothed_stats['psnr']:.2f} dB | teacher_prob: {smoothed_stats['teacher_prob']:.2f}",
                 flush=True
             )
-            with torch.no_grad():
-                print(f"stage1_bce={smoothed_loss1:.5f} stage2_heatmap={smoothed_loss2:.5f} count_loss={smoothed_loss3:.5f}", flush=True)
         scheduler.step()
 
         val_loss = 0
@@ -367,7 +358,7 @@ def train(is_video = False):
                 clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
                 noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
 
-                output = forward_pass(noisy_img.to(dtype), None, model.module, device, call_loss=False, is_video=is_video)
+                output = forward_pass(noisy_img.to(dtype), None, model.module, device, call_loss=False)
                 cleaned_img = output.clean_img
 
                 val_loss += F.l1_loss(cleaned_img.real, clean_img.squeeze(1).to(device=device, dtype=dtype)).item()
@@ -398,4 +389,4 @@ def train(is_video = False):
     dist.destroy_process_group()
 
 if __name__ == "__main__":
-    train(is_video=False)
+    train()
