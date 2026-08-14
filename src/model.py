@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as checkpoint
 
 class DilatedResBlock(nn.Module):
     def __init__(self, ch, dilation=1):
@@ -105,7 +106,7 @@ class MirageNet(nn.Module):
 
     def forward(self, res512, h=None):
         c, h = self.coarse(F.max_pool2d(res512, 8), h)
-        cu = F.interpolate(c, scale_factor=16, mode="bilinear", align_corners=False)
+        cu = F.interpolate(c, size=res512.shape[-2:], mode="bilinear", align_corners=False)
         return self.fine(res512, cu), c, h
 
 class StreamingMirageNet(nn.Module):
@@ -120,6 +121,9 @@ class StreamingMirageNet(nn.Module):
         self.updater = DeltaUpdater()
         self.tau = tau
         self.reset()
+
+    def count_parameters(self):
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def reset(self):
         self.h = None

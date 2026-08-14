@@ -1,6 +1,9 @@
 import os
+os.makedirs("/kaggle/working/torch_kernel_cache", exist_ok=True)
+os.environ["TORCH_KERNEL_CACHE_DIR"] = "/kaggle/working/torch_kernel_cache"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
+import math
 import torch
 from soap import SOAP
 import matplotlib.pyplot as plt
@@ -19,6 +22,7 @@ class MirageReturn:
     loss: torch.Tensor = None
     coarse_map: torch.Tensor = None   # interpretability figure for the paper
     stats: dict = None
+    state: dict = None
 
 
 def spectral_residual(ksize, x):
@@ -59,7 +63,7 @@ def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
     cleaned = cleaned.clamp(0, 1)
     return cleaned
 
-def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
+def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
                  lam=1e-3, beta=0.5, teacher_prob=0.0):
     KSIZE = 31
     DEPTH = 0.95
@@ -74,17 +78,18 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
     if clean_batch is not None:
         clean_batch = clean_batch.to(device)
 
-    # rolling state, carried across the whole video (no chunk resets),
-    # so the model learns the exact P-transitions it will see at inference
-    g_own_prev = None      # the model's own previous (blended) gate
-    g_teach_prev = None    # the teacher's previous gate
-    mag_prev = None
-    h = None
-
     recon = recon_hat = dist = budget = 0.0
     cleaned_frames = []
     gates_list = []
     coarse_last = None
+
+    # rolling state, carried across the whole video (no chunk resets),
+    # so the model learns the exact P-transitions it will see at inference
+    if state is None:
+        g_own_prev = None; g_teach_prev = None; mag_prev = None; h = None
+    else:
+        g_own_prev = state["g_own_prev"]; g_teach_prev = state["g_teach_prev"]
+        mag_prev = state["mag_prev"];     h = state["h"]
 
     for t in range(T):
         frame = noisy_batch[:, t]
@@ -161,11 +166,13 @@ def forward_pass(noisy_batch, clean_batch, model, device, call_loss=True,
                 'budget': (budget / T).item(),
                 'dist': (dist / T).item(),
                 'avg_r': avg_r.item(),
-                'avg_g': avg_g.item(),
+                'avg_g': avg_g,
                 'psnr': psnr,
                 'teacher_prob': teacher_prob,
             }
-        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse_last, stats=stats)
+        new_state = {"g_own_prev": g_own_prev, "g_teach_prev": g_teach_prev,
+                     "mag_prev": mag_prev, "h": h.detach() if h is not None else None}
+        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse_last, stats=stats, state=new_state)
     return MirageReturn(clean_img=cleaned, coarse_map=coarse_last)
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
@@ -276,9 +283,9 @@ def train():
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 1, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 1, sampler=val_sampler, generator=generator)
 
-    num_epochs = 30
+    num_epochs = 5
     optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=1e-3))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs + 5)
     optimizer.state.clear()
 
     num_of_vals = 50
@@ -292,6 +299,7 @@ def train():
         print("started training")
         print(f"model size: {model.module.count_parameters()}")
 
+    CHUNK = 16
     for epoch in range(1, num_epochs + 1):
         if local_rank == 0:
             print(f"Epoch: {epoch}")
@@ -319,23 +327,35 @@ def train():
             total_steps = 5 * len(dataset) # five epochs
             current_step = (epoch - 1) * len(dataset) + i
             teacher_prob = max(0.0, 1.0 - current_step / total_steps)
-            output = forward_pass(noisy_img.to(dtype), clean_img, model.module, device, call_loss=True, teacher_prob=teacher_prob)
-            loss = output.loss
 
-            loss /= accum_grad
+            T = noisy_img.shape[1]
+            n_seg = max(1, math.ceil(T / CHUNK))
+            state = None
+            optimizer.zero_grad()
+
+            for s, t0 in enumerate(range(0, T, CHUNK)):
+                seg_n = noisy_img[:, t0:t0 + CHUNK]
+                seg_c = clean_img[:, t0:t0 + CHUNK]
+                last_seg = (s == n_seg - 1)
+
+                # sync gradients only on the last chunk of the video (DDP)
+                with (model.no_sync() if not last_seg else nullcontext()):
+                    output = forward_pass(seg_n, seg_c, model.module, device,
+                                          state=state, call_loss=True,
+                                          teacher_prob=teacher_prob)
+                    state = output.state
+                    (output.loss / n_seg).backward() 
 
             is_step = ((i + 1) % accum_grad) == 0
-            with (model.no_sync() if not is_step else nullcontext()):
-                loss.backward()
             if is_step:
                 optimizer.step()
                 optimizer.zero_grad()
 
             if smoothed_loss is None:
-                smoothed_loss = loss.detach().item() * accum_grad
+                smoothed_loss = output.loss.detach().item() * accum_grad
                 smoothed_stats = {k: v for k, v in output.stats.items()}
             else:
-                smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * loss.detach().item() * accum_grad
+                smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * output.loss.detach().item() * accum_grad
                 for k in smoothed_stats:
                     smoothed_stats[k] = smoothed_stats[k] * ema_loss + (1 - ema_loss) * output.stats[k]
 
