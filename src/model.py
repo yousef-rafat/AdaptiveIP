@@ -149,16 +149,19 @@ class StreamingMirageNet(nn.Module):
         else:
             g_hat = None
 
+        z512 = F.max_pool2d(z, 2)
+        res512 = F.max_pool2d(res_norm, 2)
+
         if first:
             g = g_hat
         elif self.training:
-            delta, M = self.updater(z, self.g_prev, res_norm)
+            delta, M = self.updater(z512, self.g_prev, res512)
             g = torch.clamp(self.g_prev + M * delta, 0.0, 1.0)
         else:
             if refresh:
                 g = g_hat
             else:
-                delta, M = self.updater(z, self.g_prev, res_norm)
+                delta, M = self.updater(z512, self.g_prev, res512)
                 g = torch.clamp(self.g_prev + M * delta, 0.0, 1.0)
 
         self.g_prev = g.detach()

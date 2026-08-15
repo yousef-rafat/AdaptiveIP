@@ -64,7 +64,7 @@ def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
     return cleaned
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
-                 lam=1e-3, beta=0.5, teacher_prob=0.0):
+                 lambda_quality=1.0, quality_tol=0.01, teacher_prob=0.0):
     KSIZE = 31
     DEPTH = 0.95
 
@@ -78,7 +78,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     if clean_batch is not None:
         clean_batch = clean_batch.to(device)
 
-    recon = recon_hat = dist = budget = 0.0
+    recon = recon_hat = budget = 0.0
     cleaned_frames = []
     gates_list = []
     coarse_last = None
@@ -122,8 +122,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
             g = g_hat
         else:
             # scheduled sampling: with prob teacher_prob feed the updater the perfect
-            # teacher state (stable early), else its OWN previous output (matches
-            # inference, fixes exposure bias). anneal teacher_prob 1 -> 0 over training.
+            # teacher state (stable early), else its own previous output (matches inference)
+            # this lets the updater gradually learn to operate without the teacher
             use_teacher = (torch.rand(B, 1, 1, 1, device=device) < teacher_prob)
             g_prev = torch.where(use_teacher, g_teach_prev, g_own_prev)
 
@@ -131,21 +131,26 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
             delta, M = model.updater(z512, g_prev, res512)
             g_upd = torch.clamp(g_prev + M * delta, 0.0, 1.0)
 
-            # soft blend in training (hard switch at inference); dist below keeps the
-            # two branches agreeing so the soft/hard gap stays small
+            # soft blend in training (hard switch at inference); the Lagrangian
+            # below decides how much teacher usage is actually worth paying for
             g = r * g_hat + (1 - r) * g_upd
 
-        gates_list.append(g.mean().item())
+        gates_list.append(r.mean().item())
         cleaned = apply_gate(noisy_fft, g, H, W, device, DEPTH)
         cleaned_frames.append(cleaned)
 
         if call_loss:
             recon = recon + F.l1_loss(cleaned, clean_batch[:, t])
+
+            # teacher reconstruction loss; this trains the expensive I-frame
+            # branch and also provides the quality reference for the constraint
             recon_hat = recon_hat + F.l1_loss(
-                apply_gate(noisy_fft, g_hat, H, W, device, DEPTH), clean_batch[:, t])
+                apply_gate(noisy_fft, g_hat, H, W, device, DEPTH),
+                clean_batch[:, t]
+            )
+
+            # soft I-frame usage / teacher usage
             budget = budget + r.mean()
-            if g_own_prev is not None:
-                dist = dist + F.mse_loss(g_upd, g_hat.detach())
 
         # advance both caches so the next frame can choose teacher vs own
         g_own_prev = g.detach()
@@ -155,24 +160,53 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     cleaned = torch.stack(cleaned_frames, dim=1)
 
     if call_loss:
-        loss = (recon + recon_hat + lam * budget + beta * dist) / T
+        recon_mean = recon / T
+        recon_hat_mean = recon_hat / T
+        avg_r = budget / T
+
+        # quality constraint:
+        # the routed system should stay within quality_tol of the teacher
+        #
+        # relative form is used so the tolerance scales with the difficulty
+        # of the current sequence instead of depending on the absolute loss
+        quality_ratio = recon_mean / (recon_hat_mean.detach() + 1e-8)
+        quality_gap = quality_ratio - (1.0 + quality_tol)
+
+        # primal objective:
+        #   1. keep the teacher branch itself good
+        #   2. use as few I-frames as possible
+        #
+        # lambda_quality is the dual variable for the quality constraint below
+        loss = (
+            recon_mean              # routed output quality
+            + 0.1 * recon_hat_mean  # teacher as reference
+            + 0.01 * avg_r          # routing penalty
+            + lambda_quality * quality_gap
+        )
+
         with torch.no_grad():
-            avg_r = budget / T
-            avg_g = sum(gates_list) / len(gates_list)
             psnr = -10 * torch.log10(((cleaned - clean_batch) ** 2).mean()).item()
+
             stats = {
-                'recon': (recon / T).item(),
-                'recon_hat': (recon_hat / T).item(),
-                'budget': (budget / T).item(),
-                'dist': (dist / T).item(),
+                'recon': recon_mean.item(),
+                'recon_hat': recon_hat_mean.item(),
+                'budget': avg_r.item(),
                 'avg_r': avg_r.item(),
-                'avg_g': avg_g,
+                'quality_ratio': quality_ratio.item(),
+                'quality_gap': quality_gap.item(),
+                'lambda_quality': lambda_quality,
                 'psnr': psnr,
                 'teacher_prob': teacher_prob,
             }
+
         new_state = {"g_own_prev": g_own_prev, "g_teach_prev": g_teach_prev,
                      "mag_prev": mag_prev, "h": h.detach() if h is not None else None}
-        return MirageReturn(clean_img=cleaned, loss=loss, coarse_map=coarse_last, stats=stats, state=new_state)
+
+        return MirageReturn(
+            clean_img=cleaned, loss=loss, coarse_map=coarse_last,
+            stats=stats, state=new_state
+        )
+
     return MirageReturn(clean_img=cleaned, coarse_map=coarse_last)
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
@@ -283,7 +317,7 @@ def train():
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 1, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 1, sampler=val_sampler, generator=generator)
 
-    num_epochs = 5
+    num_epochs = 30
     optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=1e-3))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs + 5)
     optimizer.state.clear()
@@ -295,11 +329,24 @@ def train():
     ema_loss = 0.95
     accum_grad = 1
 
+    quality_tol = 0.005
+
+    # for the lagrangian multipler
+    lambda_quality = 0.1
+
+    # dual update rate
+    lambda_lr = 0.05
+
+    # keep a small EMA of the constraint so the dual variable does not react
+    # violently to individual videos
+    quality_gap_ema = 0.0
+    quality_gap_ema_decay = 0.9
+
     if local_rank == 0:
         print("started training")
         print(f"model size: {model.module.count_parameters()}")
 
-    CHUNK = 16
+    CHUNK = 8
     for epoch in range(1, num_epochs + 1):
         if local_rank == 0:
             print(f"Epoch: {epoch}")
@@ -322,9 +369,11 @@ def train():
             # details, high-level frequencies that confuses the model in training
             # solution is to create an image of img = gt + extracted_noise
             with torch.no_grad():
-                noisy_img, _ = extract_apply_moire(clean_img, noisy_img, device)
+                p_additive = 0.7
+                if torch.rand(()) < p_additive:
+                    noisy_img, _ = extract_apply_moire(clean_img, noisy_img, device)
 
-            total_steps = 5 * len(dataset) # five epochs
+            total_steps = 30 * len(dataset) # thirty epochs
             current_step = (epoch - 1) * len(dataset) + i
             teacher_prob = max(0.0, 1.0 - current_step / total_steps)
 
@@ -342,7 +391,9 @@ def train():
                 with (model.no_sync() if not last_seg else nullcontext()):
                     output = forward_pass(seg_n, seg_c, model.module, device,
                                           state=state, call_loss=True,
-                                          teacher_prob=teacher_prob)
+                                          teacher_prob=teacher_prob,
+                                          lambda_quality=lambda_quality,
+                                          quality_tol=quality_tol)
                     state = output.state
                     (output.loss / n_seg).backward() 
 
@@ -350,6 +401,21 @@ def train():
             if is_step:
                 optimizer.step()
                 optimizer.zero_grad()
+
+                # update the dual variable from the quality constraint
+                quality_gap = torch.tensor(
+                    output.stats["quality_gap"], device=device, dtype=torch.float32
+                )
+
+                # average the constraint across all DDP workers so every worker
+                # uses the exact same dual variable on the next optimization step
+                dist.all_reduce(quality_gap, op=dist.ReduceOp.SUM)
+                quality_gap /= world_size
+
+                quality_gap_ema = (quality_gap_ema_decay * quality_gap_ema 
+                                   + (1.0 - quality_gap_ema_decay) * quality_gap.item())
+
+                lambda_quality = max(0.0, lambda_quality + lambda_lr * quality_gap_ema)
 
             if smoothed_loss is None:
                 smoothed_loss = output.loss.detach().item() * accum_grad
@@ -362,10 +428,14 @@ def train():
         if local_rank == 0:
             print(
                 f"Epoch {epoch} | Loss: {smoothed_loss:.5f} | "
-                f"recon: {smoothed_stats['recon']:.5f} | recon_hat: {smoothed_stats['recon_hat']:.5f} | "
-                f"budget: {smoothed_stats['budget']:.5f} | dist: {smoothed_stats['dist']:.5f} | "
-                f"avg_r: {smoothed_stats['avg_r']:.3f} | avg_g: {smoothed_stats['avg_g']:.3f} | "
-                f"PSNR: {smoothed_stats['psnr']:.2f} dB | teacher_prob: {smoothed_stats['teacher_prob']:.2f}",
+                f"recon: {smoothed_stats['recon']:.5f} | "
+                f"recon_hat: {smoothed_stats['recon_hat']:.5f} | "
+                f"avg_r: {smoothed_stats['avg_r']:.3f} | "
+                f"quality_ratio: {smoothed_stats['quality_ratio']:.4f} | "
+                f"quality_gap: {smoothed_stats['quality_gap']:.4f} | "
+                f"lambda: {lambda_quality:.4f} | "
+                f"PSNR: {smoothed_stats['psnr']:.2f} dB | "
+                f"teacher_prob: {smoothed_stats['teacher_prob']:.2f}",
                 flush=True
             )
         scheduler.step()
