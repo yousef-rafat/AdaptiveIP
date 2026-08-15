@@ -31,37 +31,38 @@ def spectral_residual(ksize, x):
     return x - F.avg_pool2d(mag, kernel_size=ksize, stride=1, padding=0)
 
 def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
-    # upsample the fine map to the original image size
+    # fine: [B,2,512,512] -> ch0=real, ch1=imag of a complex residual
     g = F.interpolate(fine, size=(H, W), mode="bilinear", align_corners=False)
 
-    # hermitian symmetry
+    # complex residual
+    c = torch.complex(g[:, 0:1], g[:, 1:2])  # [B,1,H,W]
+
+    # hermitian-symmetrize the residual so the output stays real
     vy = (H - torch.arange(H, device=device)) % H
     vx = (W - torch.arange(W, device=device)) % W
-    g = torch.maximum(g, g[:, :, vy][:, :, :, vx])
+    c = 0.5 * (c + torch.conj(c[:, :, vy][:, :, :, vx]))
 
     # to never touch DC / axes / JPEG grid
     with torch.no_grad():
         py = torch.arange(H, device=device).view(H, 1).float()
         px = torch.arange(W, device=device).view(1, W).float()
-        dx = torch.minimum(px, W - px)
-        dy = torch.minimum(py, H - py)
+        dx = torch.minimum(px, W - px); dy = torch.minimum(py, H - py)
         gx = torch.minimum(px % 128, 128 - (px % 128))
         gy = torch.minimum(py % 128, 128 - (py % 128))
-        allowed = (((dx * dx + dy * dy) > 32 ** 2)
+        allowed = (((dx*dx + dy*dy) > 32**2)
                    & ~((gx <= 3) | (gy <= 3))
                    & ~((dx < 6) | (dy < 6))).float().view(1, 1, H, W)
-        r = torch.sqrt(dx * dx + dy * dy)
+        r = torch.sqrt(dx*dx + dy*dy)
         p = torch.clamp((128.0 - r) / 80.0, 0.0, 1.0)
-        dc_protect = (p * p * (3 - 2 * p)).view(1, 1, H, W)
+        dc_protect = (p*p*(3 - 2*p)).view(1, 1, H, W)
 
-    g = g * allowed
-    att = (1.0 - DEPTH * g) * (1 - dc_protect) + dc_protect
+    # gain = 1 + gated residual (identity start, never touch DC/axes)
+    gain = 1.0 + c * allowed * (1 - dc_protect)
 
-    cleaned = ifft2(noisy_fft * att.expand(-1, noisy_fft.shape[1], -1, -1))
+    cleaned = ifft2(noisy_fft * gain.expand(-1, noisy_fft.shape[1], -1, -1))
     if torch.is_complex(cleaned):
         cleaned = cleaned.real
-    cleaned = cleaned.clamp(0, 1)
-    return cleaned
+    return cleaned.clamp(0, 1)
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
                  lambda_quality=1.0, quality_tol=0.01, teacher_prob=0.0):
@@ -129,7 +130,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
 
             # P-frame updater: sparse residual correction of the cached gate
             delta, M = model.updater(z512, g_prev, res512)
-            g_upd = torch.clamp(g_prev + M * delta, 0.0, 1.0)
+            g_upd = g_prev + M * delta
 
             # soft blend in training (hard switch at inference); the Lagrangian
             # below decides how much teacher usage is actually worth paying for

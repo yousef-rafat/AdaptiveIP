@@ -63,29 +63,35 @@ class FineRefiner(nn.Module):
             DilatedResBlock(base, 4),
             nn.Upsample(scale_factor=2, mode="nearest"),
             nn.Conv2d(base, base//2, 3, 1, 1), nn.GroupNorm(8, base//2), nn.GELU(),
-            nn.Conv2d(base//2, 1, 1),
+            nn.Conv2d(base//2, 2, 1),
         )
+
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, res512, coarse_up):
         x = torch.cat([res512, coarse_up, res512 * coarse_up], 1)
-        return torch.sigmoid(self.net(x))
+        return self.net(x)
 
 class DeltaUpdater(nn.Module):
     """Tiny net: predicts a sparse gate delta for P-frames from cheap features.
 
-    input: z (3) + g_prev (1) + res_norm (3) = 7 -> (delta, mask)
+    input: z (3) + g_prev (2) + res_norm (3) = 8 -> (delta_real, delta_imag, mask)
     """
     def __init__(self, in_ch=3, base=16):
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(2 * in_ch + 1, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
             nn.Conv2d(base, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
-            nn.Conv2d(base, 2, 1),                      # delta, mask logit
+            nn.Conv2d(base, 3, 1),                      # delta_real, delta_imag, mask logit
         )
+        # zero-init delta head so g_upd starts equal to g_prev (identity)
+        nn.init.zeros_(self.net[-1].weight[:2])
+        nn.init.zeros_(self.net[-1].bias[:2])
 
     def forward(self, z, g_prev, res_norm):
         out = self.net(torch.cat([z, g_prev, res_norm], 1))
-        return out[:, :1], torch.sigmoid(out[:, 1:])    # delta, M
+        return out[:, :2], torch.sigmoid(out[:, 2:3])   # delta (2ch), M (1ch)
 
 class RefreshGate(nn.Module):
     def __init__(self, in_ch=3, hid=8):
