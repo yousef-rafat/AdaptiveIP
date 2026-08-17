@@ -42,14 +42,14 @@ def make_phase_weight(noisy_fft, clean_fft):
     phase_weight = phase_weight / (phase_weight.mean(dim=(-2, -1), keepdim=True) + 1e-8)
     return phase_weight.clamp(0.0, 5.0)
 
-def make_oracle_target(noisy_fft, clean):
+def make_oracle_target(noisy_fft, clean, log_gain_clip):
     clean_fft = fft2(clean)
 
     noisy_mag = torch.abs(noisy_fft)
     clean_mag = torch.abs(clean_fft)
 
     log_gain_rgb = torch.log(clean_mag + 1e-6) - torch.log(noisy_mag + 1e-6)
-    log_gain_rgb = log_gain_rgb.clamp(-LOG_GAIN_CLIP, LOG_GAIN_CLIP)
+    log_gain_rgb = log_gain_rgb.clamp(-log_gain_clip, log_gain_clip)
     oracle_log_gain = log_gain_rgb.mean(dim=1, keepdim=True)
 
     cross = clean_fft * torch.conj(noisy_fft)
@@ -129,6 +129,7 @@ def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
                  lambda_quality=1.0, quality_tol=0.01, teacher_prob=0.0):
     DEPTH = 0.95
+    LOG_GAIN_CLIP = 4.0
 
     if noisy_batch.dim() == 4:
         noisy_batch = noisy_batch.unsqueeze(1)
@@ -141,6 +142,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         clean_batch = clean_batch.to(device)
 
     recon = recon_hat = budget = 0.0
+    teacher_mag_sum = teacher_phase_sum = 0.0
     cleaned_frames = []
     gates_list = []
     coarse_last = None
@@ -196,8 +198,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
             recon_hat = recon_hat + F.l1_loss(cleaned_hat, clean_batch[:, t])
 
             # ---- validated teacher objective
-            gain_hat, free = gate_gain(g_hat, H, W, device)
-            oracle = make_oracle_target(noisy_fft, clean_batch[:, t])
+            gain_hat, free = gate_gain(noisy_fft, g_hat, H, W, device, DEPTH)
+            oracle = make_oracle_target(noisy_fft, clean_batch[:, t], LOG_GAIN_CLIP)
 
             gm = torch.abs(gain_hat) + 1e-8
             pred_lg = torch.log(gm).clamp(-LOG_GAIN_CLIP, LOG_GAIN_CLIP)
@@ -224,6 +226,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     if call_loss:
         recon_mean = recon / T
         recon_hat_mean = recon_hat / T
+        teacher_mag_mean = teacher_mag_sum / T
+        teacher_phase_mean = teacher_phase_sum / T
         avg_r = budget / T
 
         # quality constraint:
@@ -259,6 +263,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
                 'lambda_quality': lambda_quality,
                 'psnr': psnr,
                 'teacher_prob': teacher_prob,
+                'teacher_mag': teacher_mag_mean.item(),
+                'teacher_phase': teacher_phase_mean.item(),
             }
 
         new_state = {"g_own_prev": g_own_prev, "g_teach_prev": g_teach_prev,
@@ -492,6 +498,8 @@ def train():
                 f"Epoch {epoch} | Loss: {smoothed_loss:.5f} | "
                 f"recon: {smoothed_stats['recon']:.5f} | "
                 f"recon_hat: {smoothed_stats['recon_hat']:.5f} | "
+                f"t_mag: {smoothed_stats['teacher_mag']:.4f} | "
+                f"t_ph: {smoothed_stats['teacher_phase']:.4f} | "
                 f"avg_r: {smoothed_stats['avg_r']:.3f} | "
                 f"quality_ratio: {smoothed_stats['quality_ratio']:.4f} | "
                 f"quality_gap: {smoothed_stats['quality_gap']:.4f} | "
