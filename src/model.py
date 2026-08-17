@@ -118,7 +118,10 @@ class MirageNet(nn.Module):
         H_embed = F.gelu(self.norm(self.embed(torch.cat([F_real, F_imag, cu], dim=1))))
         Fr, Fi = torch.chunk(H_embed, 2, dim=1)
         for blk in self.blocks:
-            Fr, Fi = blk(Fr, Fi)
+            if self.use_checkpoint and self.training:
+                Fr, Fi = checkpoint.checkpoint(blk, Fr, Fi, use_reentrant=False)
+            else:
+                Fr, Fi = blk(Fr, Fi)
 
         delta = self.head(torch.cat([Fr, Fi], dim=1))
         return self.alpha * torch.tanh(delta), c, h
