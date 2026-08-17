@@ -91,9 +91,10 @@ class CoarseGate(nn.Module):
 # ============================================================
 # RATIO CORE: full-res RatioLayers, coarse map = conditioning only
 class MirageNet(nn.Module):
-    def __init__(self, in_ch=3, base=16, num_blocks=2, alpha=2.0):
+    def __init__(self, in_ch=3, base=16, num_blocks=2, alpha=2.0, use_checkpoint=True):
         super().__init__()
         self.alpha = alpha
+        self.use_checkpoint = use_checkpoint
 
         self.coarse = CoarseGate(in_ch, 32, 32)
 
@@ -161,9 +162,9 @@ class RefreshGate(nn.Module):
 class StreamingMirageNet(nn.Module):
     """I-frames run the RatioCore, P-frames run the tiny updater.
     Caches h, g_prev, mag_prev between single-frame calls."""
-    def __init__(self, tau=0.5, base=64, blocks=6):
+    def __init__(self, tau=0.5, base=64, blocks=6, use_checkpoint=True):
         super().__init__()
-        self.core = MirageNet(base=base, blocks=blocks)
+        self.core = MirageNet(base=base, blocks=blocks, use_checkpoint=use_checkpoint)
         self.gate = RefreshGate()
         self.updater = DeltaUpdater()
         self.tau = tau
