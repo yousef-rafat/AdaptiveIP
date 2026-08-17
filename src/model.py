@@ -3,23 +3,59 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 
-class DilatedResBlock(nn.Module):
-    def __init__(self, ch, dilation=1):
+
+# =====================
+# RATIO LAYERS
+class ComplexInteractionLayer(nn.Module):
+    """Explicit complex interactions: HF, HF*, |H|, |F|.
+    HF* exposes relative phase — the term that made phase gradients healthy."""
+    def __init__(self, in_c, hid_c):
         super().__init__()
-        self.conv1 = nn.Conv2d(ch, ch, 3, padding=dilation, dilation=dilation, bias=False)
-        self.norm1 = nn.GroupNorm(8, ch)
-        self.act1 = nn.GELU()
-        self.conv2 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
-        self.norm2 = nn.GroupNorm(8, ch)
-        self.act2 = nn.GELU()
+        self.mix = nn.Sequential(
+            nn.Conv2d(5 * hid_c + in_c, 2 * hid_c, kernel_size=1),
+            nn.GroupNorm(8, 2 * hid_c),
+            nn.GELU(),
+        )
 
-    def forward(self, x):
-        r = x
-        x = self.act1(self.norm1(self.conv1(x)))
-        x = self.norm2(self.conv2(x))
-        return self.act2(x + r)
+    def forward(self, Fr, Fi, Hr, Hi):
+        inter = torch.cat([
+            Hr * Fr - Hi * Fi,                              # Re(HF)
+            Hr * Fi + Hi * Fr,                              # Im(HF)
+            Hr * Fr + Hi * Fi,                              # Re(HF*) <- relative phase
+            Hi * Fr - Hr * Fi,                              # Im(HF*)
+            torch.sqrt(Hr * Hr + Hi * Hi + 1e-8),           # |H|
+            torch.sqrt(Fr * Fr + Fi * Fi + 1e-8),           # |F|
+        ], dim=1)
+        return torch.chunk(self.mix(inter), 2, dim=1)
 
 
+class ComplexRatioBlock(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = channels
+        self.to_hidden = nn.Conv2d(2 * channels, 2 * hidden, kernel_size=3, padding=1)
+        self.norm = nn.GroupNorm(8, 2 * hidden)
+        self.interaction = ComplexInteractionLayer(channels, hidden)
+        self.to_out = nn.Conv2d(2 * hidden, 2 * channels, kernel_size=3, padding=1)
+
+        nn.init.zeros_(self.to_out.weight)
+        nn.init.zeros_(self.to_out.bias)
+
+    def forward(self, F_real, F_imag):
+        F_cat = torch.cat([F_real, F_imag], dim=1)
+        H_cat = F.gelu(self.norm(self.to_hidden(F_cat)))
+        H_real, H_imag = torch.chunk(H_cat, 2, dim=1)
+
+        update_real, update_imag = self.interaction(F_real, F_imag, H_real, H_imag)
+        update_cat = torch.cat([update_real, update_imag], dim=1)
+
+        out_real, out_imag = torch.chunk(self.to_out(update_cat), 2, dim=1)
+        return F_real + out_real, F_imag + out_imag
+
+
+# ============================================================================
+# COARSE TEMPORAL CONDITIONER:
+# Pooling here is ok because the output is a smooth prior, never the gate.
 class ConvGRUCell(nn.Module):
     def __init__(self, in_ch, hidden, k=3):
         super().__init__()
@@ -37,7 +73,7 @@ class ConvGRUCell(nn.Module):
 
 
 class CoarseGate(nn.Module):
-    """Stage 1 ACROSS time: recurrent coarse gate at 32x32."""
+    """Recurrent temporal prior at 32x32 from cheap pooled log-magnitude."""
     def __init__(self, in_ch=3, base=32, hidden=32):
         super().__init__()
         self.enc = nn.Sequential(
@@ -47,51 +83,66 @@ class CoarseGate(nn.Module):
         self.cell = ConvGRUCell(hidden, hidden)
         self.head = nn.Conv2d(hidden, 1, 1)
 
-    def forward(self, x64, h=None):
-        h = self.cell(self.enc(x64), h)
+    def forward(self, x_pooled, h=None):
+        h = self.cell(self.enc(x_pooled), h)
         return torch.sigmoid(self.head(h)), h
 
 
-class FineRefiner(nn.Module):
-    """Stage 2 WITHIN frame: residual-guided learned interpolation at 512."""
-    def __init__(self, in_ch=3, base=32):
+# ============================================================
+# RATIO CORE: full-res RatioLayers, coarse map = conditioning only
+class MirageNet(nn.Module):
+    def __init__(self, in_ch=3, base=16, num_blocks=2, alpha=2.0):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(2*in_ch + 1, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
-            nn.Conv2d(base, base, 3, 2, 1), nn.GroupNorm(8, base), nn.GELU(),
-            DilatedResBlock(base, 2),
-            DilatedResBlock(base, 4),
-            nn.Upsample(scale_factor=2, mode="nearest"),
-            nn.Conv2d(base, base//2, 3, 1, 1), nn.GroupNorm(8, base//2), nn.GELU(),
-            nn.Conv2d(base//2, 2, 1),
+        self.alpha = alpha
+
+        self.coarse = CoarseGate(in_ch, 32, 32)
+
+        # +1 channel = upsampled coarse prior
+        self.embed = nn.Conv2d(2 * in_ch + 1, 2 * base, 3, padding=1)
+        self.norm = nn.GroupNorm(8, 2 * base)
+
+        self.blocks = nn.ModuleList(
+            [ComplexRatioBlock(base) for _ in range(num_blocks)]
         )
 
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        self.head = nn.Conv2d(2 * base, 2, 1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
 
-    def forward(self, res512, coarse_up):
-        x = torch.cat([res512, coarse_up, res512 * coarse_up], 1)
-        return self.net(x)
+    def forward(self, F_real, F_imag, mag, h=None):
+        # coarse temporal prior from cheap pooled log-magnitude
+        c, h = self.coarse(F.adaptive_max_pool2d(mag, 64), h)
+        cu = F.interpolate(c, size=F_real.shape[-2:], mode="bilinear", align_corners=False)
 
+        H_embed = F.gelu(self.norm(self.embed(torch.cat([F_real, F_imag, cu], dim=1))))
+        Fr, Fi = torch.chunk(H_embed, 2, dim=1)
+        for blk in self.blocks:
+            Fr, Fi = blk(Fr, Fi)
+
+        delta = self.head(torch.cat([Fr, Fi], dim=1))
+        return self.alpha * torch.tanh(delta), c, h
+
+
+# ========================
+# P-FRAME UPDATER 
 class DeltaUpdater(nn.Module):
-    """Tiny net: predicts a sparse gate delta for P-frames from cheap features.
-
-    input: z (3) + g_prev (2) + res_norm (3) = 8 -> (delta_real, delta_imag, mask)
-    """
+    """Sparse residual correction of the cached gate for P-frames.
+    input: z (3) + g_prev (2) = 5 -> (delta_real, delta_imag, mask)"""
     def __init__(self, in_ch=3, base=16):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(2 * in_ch + 1, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
+            nn.Conv2d(in_ch + 2, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
             nn.Conv2d(base, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
-            nn.Conv2d(base, 3, 1),                      # delta_real, delta_imag, mask logit
+            nn.Conv2d(base, 3, 1),
         )
         # zero-init delta head so g_upd starts equal to g_prev (identity)
         nn.init.zeros_(self.net[-1].weight[:2])
         nn.init.zeros_(self.net[-1].bias[:2])
 
-    def forward(self, z, g_prev, res_norm):
-        out = self.net(torch.cat([z, g_prev, res_norm], 1))
-        return out[:, :2], torch.sigmoid(out[:, 2:3])   # delta (2ch), M (1ch)
+    def forward(self, z, g_prev):
+        out = self.net(torch.cat([z, g_prev], 1))
+        return torch.tanh(out[:, :2]), torch.sigmoid(out[:, 2:3])
+
 
 class RefreshGate(nn.Module):
     def __init__(self, in_ch=3, hid=8):
@@ -99,30 +150,20 @@ class RefreshGate(nn.Module):
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, hid, 3, 2, 1), nn.GELU(),
             nn.Conv2d(hid, hid, 3, 2, 1), nn.GELU(),
-            nn.AdaptiveAvgPool2d(4), nn.Flatten(), nn.Linear(hid*16, 1))
-    def forward(self, z): 
+            nn.AdaptiveAvgPool2d(4), nn.Flatten(), nn.Linear(hid * 16, 1))
+
+    def forward(self, z):
         return torch.sigmoid(self.net(z)).view(-1, 1, 1, 1)
 
-class MirageNet(nn.Module):
-    """Video-native soft two-stage spectral gate. Image = T=1 (h=None)."""
-    def __init__(self, in_ch=3, base=64, hidden=64):
-        super().__init__()
-        self.coarse = CoarseGate(in_ch, base, hidden)
-        self.fine = FineRefiner(in_ch, base)
 
-    def forward(self, res512, h=None):
-        c, h = self.coarse(F.max_pool2d(res512, 8), h)
-        cu = F.interpolate(c, size=res512.shape[-2:], mode="bilinear", align_corners=False)
-        return self.fine(res512, cu), c, h
-
+# ============================================================
+# STREAMING WRAPPER (adaptive I/P logic)
 class StreamingMirageNet(nn.Module):
-    """Option 3: I-frames run the core, P-frames run the tiny updater.
-
-    Caches h, g_prev, mag_prev between single-frame calls.
-    """
-    def __init__(self, tau=0.5):
+    """I-frames run the RatioCore, P-frames run the tiny updater.
+    Caches h, g_prev, mag_prev between single-frame calls."""
+    def __init__(self, tau=0.5, base=64, blocks=6):
         super().__init__()
-        self.core = MirageNet()
+        self.core = MirageNet(base=base, blocks=blocks)
         self.gate = RefreshGate()
         self.updater = DeltaUpdater()
         self.tau = tau
@@ -136,8 +177,10 @@ class StreamingMirageNet(nn.Module):
         self.g_prev = None
         self.mag_prev = None
 
-    def step(self, res_norm, mag):
-        B = res_norm.shape[0]
+    @torch.no_grad()
+    def step(self, Fr, Fi, mag):
+        """Inference-only single-frame step."""
+        B = mag.shape[0]
         z = (mag - self.mag_prev).abs() if self.mag_prev is not None else mag
         first = self.g_prev is None
 
@@ -148,28 +191,18 @@ class StreamingMirageNet(nn.Module):
             r = self.gate(z)
             refresh = bool((r > self.tau).any())
 
-        # teacher (full CNN): always in training, only on refresh at inference
-        if self.training or refresh or first:
-            g_hat, _, h_new = self.core(F.max_pool2d(res_norm, 2), self.h)
-            self.h = h_new.detach()
+        if refresh or first:
+            g_hat, _, h_new = self.core(Fr, Fi, mag, self.h)
+            self.h = h_new
         else:
             g_hat = None
 
-        z512 = F.max_pool2d(z, 2)
-        res512 = F.max_pool2d(res_norm, 2)
-
-        if first:
+        if first or refresh:
             g = g_hat
-        elif self.training:
-            delta, M = self.updater(z512, self.g_prev, res512)
-            g = torch.clamp(self.g_prev + M * delta, 0.0, 1.0)
         else:
-            if refresh:
-                g = g_hat
-            else:
-                delta, M = self.updater(z512, self.g_prev, res512)
-                g = torch.clamp(self.g_prev + M * delta, 0.0, 1.0)
+            delta, M = self.updater(z, self.g_prev)
+            g = self.g_prev + M * delta
 
-        self.g_prev = g.detach()
-        self.mag_prev = mag.detach()
-        return g, r, (g_hat.detach() if g_hat is not None else None)
+        self.g_prev = g
+        self.mag_prev = mag
+        return g, r

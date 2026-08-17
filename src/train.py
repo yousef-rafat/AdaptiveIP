@@ -24,18 +24,73 @@ class MirageReturn:
     stats: dict = None
     state: dict = None
 
+def make_phase_weight(noisy_fft, clean_fft):
+    """
+    Supervise phase only where the clean signal is strong (the coherent
+    central blob). Outside it, the oracle phase is unlearnable white noise.
+    """
+    clean_mag = torch.abs(clean_fft).mean(dim=1, keepdim=True)
+    log_clean = torch.log(clean_mag + 1e-8)
 
-def spectral_residual(ksize, x):
-    pad = ksize // 2
-    mag = F.pad(x, (pad, pad, pad, pad), mode="circular")
-    return x - F.avg_pool2d(mag, kernel_size=ksize, stride=1, padding=0)
+    B, C, H, W = log_clean.shape
+    with torch.no_grad():
+        med = log_clean.median(-1).values.median(-1).values.view(B, C, 1, 1)
+        mad = (log_clean - med).abs().median(-1).values.median(-1).values.view(B, C, 1, 1)
 
-def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
-    # fine: [B,2,512,512] -> ch0=real, ch1=imag of a complex residual
-    g = F.interpolate(fine, size=(H, W), mode="bilinear", align_corners=False)
+    phase_weight = (log_clean - med) / (1.4826 * mad + 1e-6)
+    phase_weight = F.relu(phase_weight) + 0.05
+    phase_weight = phase_weight / (phase_weight.mean(dim=(-2, -1), keepdim=True) + 1e-8)
+    return phase_weight.clamp(0.0, 5.0)
 
-    # complex residual
-    c = torch.complex(g[:, 0:1], g[:, 1:2])  # [B,1,H,W]
+def make_oracle_target(noisy_fft, clean):
+    clean_fft = fft2(clean)
+
+    noisy_mag = torch.abs(noisy_fft)
+    clean_mag = torch.abs(clean_fft)
+
+    log_gain_rgb = torch.log(clean_mag + 1e-6) - torch.log(noisy_mag + 1e-6)
+    log_gain_rgb = log_gain_rgb.clamp(-LOG_GAIN_CLIP, LOG_GAIN_CLIP)
+    oracle_log_gain = log_gain_rgb.mean(dim=1, keepdim=True)
+
+    cross = clean_fft * torch.conj(noisy_fft)
+    cross_abs = torch.abs(cross)
+    unit_phase_rgb = cross / (cross_abs + 1e-8)
+
+    unit_phase = unit_phase_rgb.mean(dim=1, keepdim=True)
+    unit_phase = unit_phase / (torch.abs(unit_phase) + 1e-8)
+
+    oracle_phase_cos = unit_phase.real
+    oracle_phase_sin = unit_phase.imag
+
+    phase_weight = make_phase_weight(noisy_fft, clean_fft)
+
+    return {
+        "log_gain": oracle_log_gain,
+        "phase_cos": oracle_phase_cos,
+        "phase_sin": oracle_phase_sin,
+        "phase_weight": phase_weight,
+    }
+
+def make_complex_input(noisy_fft):
+    """Normalized complex input:
+    unit direction * (1 + robust-normalized log magnitude)."""
+    real, imag = noisy_fft.real, noisy_fft.imag
+    mag = torch.sqrt(real * real + imag * imag + 1e-8)
+    log_mag = torch.log1p(mag)
+
+    B, C, H, W = log_mag.shape
+    with torch.no_grad():
+        med = log_mag.median(-1).values.median(-1).values.view(B, C, 1, 1)
+        mad = (log_mag - med).abs().median(-1).values.median(-1).values.view(B, C, 1, 1)
+
+    lmn = ((log_mag - med) / (1.4826 * mad + 1e-6)).clamp(-8.0, 8.0) / 8.0
+
+    return (real / (mag + 1e-8)) * (1.0 + lmn), (imag / (mag + 1e-8)) * (1.0 + lmn)
+
+
+def gate_gain(noisy_fft, fine, H, W, device, DEPTH=0.95):
+
+    c = torch.complex(fine[:, 0:1], fine[:, 1:2])
 
     # hermitian-symmetrize the residual so the output stays real
     vy = (H - torch.arange(H, device=device)) % H
@@ -57,7 +112,14 @@ def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
         dc_protect = (p*p*(3 - 2*p)).view(1, 1, H, W)
 
     # gain = 1 + gated residual (identity start, never touch DC/axes)
-    gain = 1.0 + c * allowed * (1 - dc_protect)
+    free = allowed * (1 - dc_protect)
+    gain = 1.0 + c * free
+
+    return gain, free
+
+def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
+
+    gain, _ = gate_gain(noisy_fft, fine, H, W, device, DEPTH)
 
     cleaned = ifft2(noisy_fft * gain.expand(-1, noisy_fft.shape[1], -1, -1))
     if torch.is_complex(cleaned):
@@ -66,7 +128,6 @@ def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
                  lambda_quality=1.0, quality_tol=0.01, teacher_prob=0.0):
-    KSIZE = 31
     DEPTH = 0.95
 
     if noisy_batch.dim() == 4:
@@ -95,41 +156,29 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     for t in range(T):
         frame = noisy_batch[:, t]
 
-        # spectral residual of the noisy image
+        # complex input
         noisy_fft = fft2(frame)
+        Fr, Fi = make_complex_input(noisy_fft)
         mag = torch.log(torch.abs(noisy_fft) + 1e-8)
-        res = spectral_residual(KSIZE, mag)
 
-        # per-sample normalization of the spectral residual
-        with torch.no_grad():
-            med = res.median(-1).values.median(-1).values.view(B, C, 1, 1)
-            mad = (res - med).abs().median(-1).values.median(-1).values.view(B, C, 1, 1)
-        res_norm = ((res - med) / (1.4826 * mad + 1e-6)).clamp(-6, 12) / 12.0
-        res512 = F.max_pool2d(res_norm, 2)
-
-        # I-frame teacher for this frame (also carries the recurrent state h)
-        g_hat, coarse_last, h = model.core(res512, h)
-
-        # cheap change detector (would matter for Frame > 1)
-        # only added here for ddp
+        # cheap change detector (for refresh gate / updater)
         z = torch.abs(mag - mag_prev) if mag_prev is not None else torch.zeros_like(mag)
-        z512 = F.max_pool2d(z, 2)
         r = model.gate(z)
+
+        # I-frame teacher: full-res RatioCore, carries recurrent state h
+        g_hat, coarse_last, h = model.core(Fr, Fi, mag, h)
 
         if g_own_prev is None:
             # first frame is always an I-frame
-            _ = model.updater(z512, g_hat, res512)
+            _ = model.updater(z, g_hat)
             r = torch.ones(B, 1, 1, 1, device=device)
             g = g_hat
         else:
-            # scheduled sampling: with prob teacher_prob feed the updater the perfect
-            # teacher state (stable early), else its own previous output (matches inference)
-            # this lets the updater gradually learn to operate without the teacher
             use_teacher = (torch.rand(B, 1, 1, 1, device=device) < teacher_prob)
             g_prev = torch.where(use_teacher, g_teach_prev, g_own_prev)
 
             # P-frame updater: sparse residual correction of the cached gate
-            delta, M = model.updater(z512, g_prev, res512)
+            delta, M = model.updater(z, g_prev)
             g_upd = g_prev + M * delta
 
             # soft blend in training (hard switch at inference); the Lagrangian
@@ -143,14 +192,26 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         if call_loss:
             recon = recon + F.l1_loss(cleaned, clean_batch[:, t])
 
-            # teacher reconstruction loss; this trains the expensive I-frame
-            # branch and also provides the quality reference for the constraint
-            recon_hat = recon_hat + F.l1_loss(
-                apply_gate(noisy_fft, g_hat, H, W, device, DEPTH),
-                clean_batch[:, t]
-            )
+            cleaned_hat = apply_gate(noisy_fft, g_hat, H, W, device, DEPTH)
+            recon_hat = recon_hat + F.l1_loss(cleaned_hat, clean_batch[:, t])
 
-            # soft I-frame usage / teacher usage
+            # ---- validated teacher objective
+            gain_hat, free = gate_gain(g_hat, H, W, device)
+            oracle = make_oracle_target(noisy_fft, clean_batch[:, t])
+
+            gm = torch.abs(gain_hat) + 1e-8
+            pred_lg = torch.log(gm).clamp(-LOG_GAIN_CLIP, LOG_GAIN_CLIP)
+            pc = gain_hat.real / gm
+            ps = gain_hat.imag / gm
+
+            free_sum = free.sum() + 1e-8
+            t_mag = (F.smooth_l1_loss(pred_lg, oracle["log_gain"], reduction="none") * free).sum() / free_sum
+            pw = oracle["phase_weight"] * free
+            t_phase = (((pc - oracle["phase_cos"]) ** 2 + (ps - oracle["phase_sin"]) ** 2) * pw).sum() / (pw.sum() + 1e-8)
+
+            teacher_mag_sum += t_mag
+            teacher_phase_sum += t_phase
+
             budget = budget + r.mean()
 
         # advance both caches so the next frame can choose teacher vs own
@@ -179,10 +240,10 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         #
         # lambda_quality is the dual variable for the quality constraint below
         loss = (
-            recon_mean              # routed output quality
-            + 0.1 * recon_hat_mean  # teacher as reference
-            + 0.01 * avg_r          # routing penalty
-            + lambda_quality * quality_gap
+            recon_mean                                                    # routed output, end-to-end (trains updater+router as before)
+            + (teacher_mag_mean + teacher_phase_mean + 0.5 * recon_hat_mean)  # the validated triple, teacher only
+            + 0.01 * avg_r                                                # routing penalty
+            + lambda_quality * quality_gap                                # Lagrangian
         )
 
         with torch.no_grad():
