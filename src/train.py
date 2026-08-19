@@ -11,124 +11,54 @@ import torch.nn.functional as F
 import torch.distributed as dist
 from dataclasses import dataclass
 from contextlib import nullcontext
-from model import StreamingMirageNet
 from dataset_synth import MirageDataset
 from safetensors.torch import save_file, load_file
-from fourier import fft2, ifft2, extract_apply_moire
+from model import StreamingMirageNet, canon_y, y2c, wiener_teacher_loss_dtcwt
 
 @dataclass
 class MirageReturn:
     clean_img: torch.Tensor
     loss: torch.Tensor = None
-    coarse_map: torch.Tensor = None   # interpretability figure for the paper
     stats: dict = None
     state: dict = None
 
-def make_phase_weight(noisy_fft, clean_fft):
-    """
-    Supervise phase only where the clean signal is strong (the coherent
-    central blob). Outside it, the oracle phase is unlearnable white noise.
-    """
-    clean_mag = torch.abs(clean_fft).mean(dim=1, keepdim=True)
-    log_clean = torch.log(clean_mag + 1e-8)
+# Add this helper function above your forward_pass
+def wiener_teacher_loss_fft(noisy_fft, clean_img, gain_hat, free, log_gain_clip=4.0, eps_lambda=0.05, min_rel_mag=0.1):
+    """New Wiener-regularized teacher gain loss."""
+    n = noisy_fft.detach()
+    c = fft2(clean_img).detach() # Assumes fft2 is in scope
+    
+    n_abs = n.abs()
+    free_w = free.detach().float()
+    free_mask = free_w > 0.5
 
-    B, C, H, W = log_clean.shape
+    if free_mask.any():
+        active_abs = n_abs[free_mask]
+        med_abs = active_abs.median()
+        min_mag = (min_rel_mag * med_abs).clamp_min(1e-8)
+        eps = (eps_lambda * active_abs.pow(2).median()).clamp_min(1e-12)
+    else:
+        min_mag = torch.tensor(1e-8, device=n.device)
+        eps = torch.tensor(1e-8, device=n.device)
+
+    valid = (n_abs >= min_mag).float()
+    w = free_w * valid
+    denom = w.sum().clamp_min(1.0)
+
     with torch.no_grad():
-        med = log_clean.median(-1).values.median(-1).values.view(B, C, 1, 1)
-        mad = (log_clean - med).abs().median(-1).values.median(-1).values.view(B, C, 1, 1)
+        D = n_abs.pow(2) + eps
+        Gstar = c * torch.conj(n) / D
+        max_gain = torch.exp(torch.tensor(float(log_gain_clip), device=n.device))
+        gmag = Gstar.abs()
+        scale = torch.clamp(max_gain / (gmag + 1e-8), max=1.0)
+        Gstar = Gstar * scale
 
-    phase_weight = (log_clean - med) / (1.4826 * mad + 1e-6)
-    phase_weight = F.relu(phase_weight) + 0.05
-    phase_weight = phase_weight / (phase_weight.mean(dim=(-2, -1), keepdim=True) + 1e-8)
-    return phase_weight.clamp(0.0, 5.0)
+    err = (gain_hat - Gstar).abs().pow(2)
+    return (err * w).sum() / denom
 
-def make_oracle_target(noisy_fft, clean, log_gain_clip):
-    clean_fft = fft2(clean)
-
-    noisy_mag = torch.abs(noisy_fft)
-    clean_mag = torch.abs(clean_fft)
-
-    log_gain_rgb = torch.log(clean_mag + 1e-6) - torch.log(noisy_mag + 1e-6)
-    log_gain_rgb = log_gain_rgb.clamp(-log_gain_clip, log_gain_clip)
-    oracle_log_gain = log_gain_rgb.mean(dim=1, keepdim=True)
-
-    cross = clean_fft * torch.conj(noisy_fft)
-    cross_abs = torch.abs(cross)
-    unit_phase_rgb = cross / (cross_abs + 1e-8)
-
-    unit_phase = unit_phase_rgb.mean(dim=1, keepdim=True)
-    unit_phase = unit_phase / (torch.abs(unit_phase) + 1e-8)
-
-    oracle_phase_cos = unit_phase.real
-    oracle_phase_sin = unit_phase.imag
-
-    phase_weight = make_phase_weight(noisy_fft, clean_fft)
-
-    return {
-        "log_gain": oracle_log_gain,
-        "phase_cos": oracle_phase_cos,
-        "phase_sin": oracle_phase_sin,
-        "phase_weight": phase_weight,
-    }
-
-def make_complex_input(noisy_fft):
-    """Normalized complex input:
-    unit direction * (1 + robust-normalized log magnitude)."""
-    real, imag = noisy_fft.real, noisy_fft.imag
-    mag = torch.sqrt(real * real + imag * imag + 1e-8)
-    log_mag = torch.log1p(mag)
-
-    B, C, H, W = log_mag.shape
-    with torch.no_grad():
-        med = log_mag.median(-1).values.median(-1).values.view(B, C, 1, 1)
-        mad = (log_mag - med).abs().median(-1).values.median(-1).values.view(B, C, 1, 1)
-
-    lmn = ((log_mag - med) / (1.4826 * mad + 1e-6)).clamp(-8.0, 8.0) / 8.0
-
-    return (real / (mag + 1e-8)) * (1.0 + lmn), (imag / (mag + 1e-8)) * (1.0 + lmn)
-
-
-def gate_gain(noisy_fft, fine, H, W, device, DEPTH=0.95):
-
-    c = torch.complex(fine[:, 0:1], fine[:, 1:2])
-
-    # hermitian-symmetrize the residual so the output stays real
-    vy = (H - torch.arange(H, device=device)) % H
-    vx = (W - torch.arange(W, device=device)) % W
-    c = 0.5 * (c + torch.conj(c[:, :, vy][:, :, :, vx]))
-
-    # to never touch DC / axes / JPEG grid
-    with torch.no_grad():
-        py = torch.arange(H, device=device).view(H, 1).float()
-        px = torch.arange(W, device=device).view(1, W).float()
-        dx = torch.minimum(px, W - px); dy = torch.minimum(py, H - py)
-        gx = torch.minimum(px % 128, 128 - (px % 128))
-        gy = torch.minimum(py % 128, 128 - (py % 128))
-        allowed = (((dx*dx + dy*dy) > 32**2)
-                   & ~((gx <= 3) | (gy <= 3))
-                   & ~((dx < 6) | (dy < 6))).float().view(1, 1, H, W)
-        r = torch.sqrt(dx*dx + dy*dy)
-        p = torch.clamp((128.0 - r) / 80.0, 0.0, 1.0)
-        dc_protect = (p*p*(3 - 2*p)).view(1, 1, H, W)
-
-    # gain = 1 + gated residual (identity start, never touch DC/axes)
-    free = allowed * (1 - dc_protect)
-    gain = 1.0 + c * free
-
-    return gain, free
-
-def apply_gate(noisy_fft, fine, H, W, device, DEPTH=0.95):
-
-    gain, _ = gate_gain(noisy_fft, fine, H, W, device, DEPTH)
-
-    cleaned = ifft2(noisy_fft * gain.expand(-1, noisy_fft.shape[1], -1, -1))
-    if torch.is_complex(cleaned):
-        cleaned = cleaned.real
-    return cleaned.clamp(0, 1)
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
                  lambda_quality=1.0, quality_tol=0.01, teacher_prob=0.0):
-    DEPTH = 0.95
     LOG_GAIN_CLIP = 4.0
 
     if noisy_batch.dim() == 4:
@@ -137,97 +67,88 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
             clean_batch = clean_batch.unsqueeze(1)
     B, T, C, H, W = noisy_batch.shape
 
-    noisy_batch = noisy_batch.to(device)
-    if clean_batch is not None:
-        clean_batch = clean_batch.to(device)
-
     recon = recon_hat = budget = 0.0
-    teacher_mag_sum = teacher_phase_sum = 0.0
+    teacher_gain_sum = 0.0
     cleaned_frames = []
     gates_list = []
-    coarse_last = None
 
     # rolling state, carried across the whole video (no chunk resets),
     # so the model learns the exact P-transitions it will see at inference
     if state is None:
-        g_own_prev = None; g_teach_prev = None; mag_prev = None; h = None
+        g_prev = None; cleaned_hat_prev = None; frame_prev = None; h_smooth = None
     else:
-        g_own_prev = state["g_own_prev"]; g_teach_prev = state["g_teach_prev"]
-        mag_prev = state["mag_prev"];     h = state["h"]
+        g_prev = state["g_prev"]; cleaned_hat_prev = state["cleaned_hat_prev"]
+        frame_prev = state["frame_prev"]; h_smooth = state["h_smooth"]
+        
+    # we need dwt to get Cc for the teacher loss
+    dwt = model.core.dwt
 
     for t in range(T):
-        frame = noisy_batch[:, t]
+        frame = noisy_batch[:, t].to(device, non_blocking=True).float() / 255.0
+        clean = clean_batch[:, t].to(device, non_blocking=True).float() / 255.0
 
-        # complex input
-        noisy_fft = fft2(frame)
-        Fr, Fi = make_complex_input(noisy_fft)
-        mag = torch.log(torch.abs(noisy_fft) + 1e-8)
-
-        # cheap change detector (for refresh gate / updater)
-        z = torch.abs(mag - mag_prev) if mag_prev is not None else torch.zeros_like(mag)
+        # spatial change detector (for refresh gate / updater)
+        z = torch.abs(frame - frame_prev) if frame_prev is not None else torch.zeros_like(frame)
         r = model.gate(z)
 
-        # I-frame teacher: full-res RatioCore, carries recurrent state h
-        g_hat, coarse_last, h = model.core(Fr, Fi, mag, h)
+        # I-frame teacher: full-res DTCWTRatioCore
+        cleaned_hat, Gs, Cn = model.core(frame)
 
-        if g_own_prev is None:
+        if g_prev is None:
             # first frame is always an I-frame
-            _ = model.updater(z, g_hat)
+            _ = model.updater(z, cleaned_hat)
             r = torch.ones(B, 1, 1, 1, device=device)
-            g = g_hat
+            g = cleaned_hat
         else:
             use_teacher = (torch.rand(B, 1, 1, 1, device=device) < teacher_prob)
-            g_prev = torch.where(use_teacher, g_teach_prev, g_own_prev)
+            g_prev_choice = torch.where(use_teacher, cleaned_hat_prev, g_prev)
 
-            # P-frame updater: sparse residual correction of the cached gate
-            delta, M = model.updater(z, g_prev)
-            g_upd = g_prev + M * delta
+            # P-frame updater: sparse residual correction of the cached cleaned frame
+            delta, M = model.updater(z, g_prev_choice)
+            g_upd = g_prev_choice + M * delta
 
             # soft blend in training (hard switch at inference); the Lagrangian
             # below decides how much teacher usage is actually worth paying for
-            g = r * g_hat + (1 - r) * g_upd
+            g = r * cleaned_hat + (1 - r) * g_upd
 
         gates_list.append(r.mean().item())
-        cleaned = apply_gate(noisy_fft, g, H, W, device, DEPTH)
-        cleaned_frames.append(cleaned)
+        
+        # apply temporal smoother to prevent flicker
+        g_smooth, h_smooth = model.temporal_smoother(g, h_smooth)
+        g_smooth = g_smooth.clamp(0.0, 1.0)
+        cleaned_frames.append(g_smooth)
 
         if call_loss:
-            recon = recon + F.l1_loss(cleaned, clean_batch[:, t])
+            recon = recon + F.l1_loss(g_smooth, clean)
+            recon_hat = recon_hat + F.l1_loss(cleaned_hat, clean)
 
-            cleaned_hat = apply_gate(noisy_fft, g_hat, H, W, device, DEPTH)
-            recon_hat = recon_hat + F.l1_loss(cleaned_hat, clean_batch[:, t])
-
-            # ---- validated teacher objective
-            gain_hat, free = gate_gain(noisy_fft, g_hat, H, W, device, DEPTH)
-            oracle = make_oracle_target(noisy_fft, clean_batch[:, t], LOG_GAIN_CLIP)
-
-            gm = torch.abs(gain_hat) + 1e-8
-            pred_lg = torch.log(gm).clamp(-LOG_GAIN_CLIP, LOG_GAIN_CLIP)
-            pc = gain_hat.real / gm
-            ps = gain_hat.imag / gm
-
-            free_sum = free.sum() + 1e-8
-            t_mag = (F.smooth_l1_loss(pred_lg, oracle["log_gain"], reduction="none") * free).sum() / free_sum
-            pw = oracle["phase_weight"] * free
-            t_phase = (((pc - oracle["phase_cos"]) ** 2 + (ps - oracle["phase_sin"]) ** 2) * pw).sum() / (pw.sum() + 1e-8)
-
-            teacher_mag_sum += t_mag
-            teacher_phase_sum += t_phase
+            # Wiener-normalized teacher objective
+            with torch.no_grad():
+                yl_c, yh_c = dwt(clean)
+                Cc = []
+                for y_c in yh_c:
+                    yc_c, _ = canon_y(y_c)
+                    Cc.append(y2c(yc_c))
+            
+            teacher_gain = wiener_teacher_loss_dtcwt(
+                Gs_pred=Gs, Cn=Cn, Cc=Cc,
+                eps_lambda=0.05, log_gain_clip=LOG_GAIN_CLIP,
+            )
+            teacher_gain_sum += teacher_gain
 
             budget = budget + r.mean()
 
         # advance both caches so the next frame can choose teacher vs own
-        g_own_prev = g.detach()
-        g_teach_prev = g_hat.detach()
-        mag_prev = mag.detach()
+        g_prev = g_smooth.detach()
+        cleaned_hat_prev = cleaned_hat.detach()
+        frame_prev = frame.detach()
 
     cleaned = torch.stack(cleaned_frames, dim=1)
 
     if call_loss:
         recon_mean = recon / T
         recon_hat_mean = recon_hat / T
-        teacher_mag_mean = teacher_mag_sum / T
-        teacher_phase_mean = teacher_phase_sum / T
+        teacher_gain_mean = teacher_gain_sum / T
         avg_r = budget / T
 
         # quality constraint:
@@ -245,7 +166,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         # lambda_quality is the dual variable for the quality constraint below
         loss = (
             recon_mean                                                    # routed output, end-to-end (trains updater+router as before)
-            + (teacher_mag_mean + teacher_phase_mean + 0.5 * recon_hat_mean)  # the validated triple, teacher only
+            teacher_gain_mean                                             # Wiener gain loss
             + 0.01 * avg_r                                                # routing penalty
             + lambda_quality * quality_gap                                # Lagrangian
         )
@@ -263,19 +184,17 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
                 'lambda_quality': lambda_quality,
                 'psnr': psnr,
                 'teacher_prob': teacher_prob,
-                'teacher_mag': teacher_mag_mean.item(),
-                'teacher_phase': teacher_phase_mean.item(),
+                'teacher_gain': teacher_gain_mean.item(),
             }
 
-        new_state = {"g_own_prev": g_own_prev, "g_teach_prev": g_teach_prev,
-                     "mag_prev": mag_prev, "h": h.detach() if h is not None else None}
+        new_state = {"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
+                     "frame_prev": frame_prev, "h_smooth": h_smooth.detach() if h_smooth is not None else None}
 
         return MirageReturn(
-            clean_img=cleaned, loss=loss, coarse_map=coarse_last,
-            stats=stats, state=new_state
+            clean_img=cleaned, loss=loss, stats=stats, state=new_state
         )
 
-    return MirageReturn(clean_img=cleaned, coarse_map=coarse_last)
+    return MirageReturn(clean_img=cleaned)
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
     _, ax = plt.subplots(2, 3, figsize=(18, 12))
@@ -358,6 +277,9 @@ def train():
         model.load_state_dict(ckpt, strict=False)
         print("ckpt loaded")
 
+    # compile
+    model = torch.compile(model, dynamic=True)
+
     def return_ddp_model(model):
         return torch.nn.parallel.DistributedDataParallel(
             model,
@@ -414,7 +336,7 @@ def train():
         print("started training")
         print(f"model size: {model.module.count_parameters()}")
 
-    CHUNK = 8
+    CHUNK = 4
     for epoch in range(1, num_epochs + 1):
         if local_rank == 0:
             print(f"Epoch: {epoch}")
@@ -426,20 +348,6 @@ def train():
         train_sampler.set_epoch(epoch)
 
         for i, (clean_img, noisy_img) in enumerate(dataset):
-
-            if clean_img is None:
-                continue
-
-            clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
-            noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
-
-            # NOTE: the datasets with synth (img, noise) pairs create images with different
-            # details, high-level frequencies that confuses the model in training
-            # solution is to create an image of img = gt + extracted_noise
-            with torch.no_grad():
-                p_additive = 0.7
-                if torch.rand(()) < p_additive:
-                    noisy_img, _ = extract_apply_moire(clean_img, noisy_img, device)
 
             total_steps = 30 * len(dataset) # thirty epochs
             current_step = (epoch - 1) * len(dataset) + i
