@@ -30,42 +30,6 @@ def decanon_y(y, tag):
     if tag[0] == "p2": return y.permute(0, 1, 4, 2, 3, 5)
     raise RuntimeError(f"Unknown decanon tag: {tag}")
 
-
-# ============================================================
-# TEMPORAL MODULES
-# ============================================================
-class ConvGRUCell(nn.Module):
-    def __init__(self, in_ch, hidden, k=3):
-        super().__init__()
-        self.Wz = nn.Conv2d(in_ch, hidden, k, padding=1); self.Uz = nn.Conv2d(hidden, hidden, k, padding=1)
-        self.Wr = nn.Conv2d(in_ch, hidden, k, padding=1); self.Ur = nn.Conv2d(hidden, hidden, k, padding=1)
-        self.Wh = nn.Conv2d(in_ch, hidden, k, padding=1); self.Uh = nn.Conv2d(hidden, hidden, k, padding=1)
-
-    def forward(self, x, h):
-        if h is None:
-            h = torch.zeros(x.shape[0], self.Uz.out_channels, x.shape[2], x.shape[3], device=x.device)
-        z = torch.sigmoid(self.Wz(x) + self.Uz(h))
-        r = torch.sigmoid(self.Wr(x) + self.Ur(h))
-        h_hat = torch.tanh(self.Wh(x) + r * self.Uh(h))
-        return (1 - z) * h + z * h_hat
-
-
-class TemporalSmoother(nn.Module):
-    """ConvGRU to smooth the final cleaned image over time to prevent flicker."""
-    def __init__(self, in_ch=3, hidden=32):
-        super().__init__()
-        self.gru = ConvGRUCell(in_ch, hidden)
-        self.head = nn.Sequential(
-            nn.Conv2d(hidden, hidden, 3, padding=1), nn.GELU(),
-            nn.Conv2d(hidden, in_ch, 1)
-        )
-        
-    def forward(self, x, h_prev):
-        h_new = self.gru(x, h_prev)
-        out = self.head(h_new)
-        return out, h_new
-
-
 # ============================================================
 # RATIO LAYERS
 # ============================================================
@@ -332,7 +296,6 @@ class StreamingMirageNet(nn.Module):
         )
         self.gate = RefreshGate(in_ch=3)
         self.updater = DeltaUpdater(in_ch=3)
-        self.temporal_smoother = TemporalSmoother(in_ch=3, hidden=32)
         self.tau = tau
         self.reset()
 

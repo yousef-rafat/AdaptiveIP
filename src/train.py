@@ -75,10 +75,10 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     # rolling state, carried across the whole video (no chunk resets),
     # so the model learns the exact P-transitions it will see at inference
     if state is None:
-        g_prev = None; cleaned_hat_prev = None; frame_prev = None; h_smooth = None
+        g_prev = None; cleaned_hat_prev = None; frame_prev = None
     else:
         g_prev = state["g_prev"]; cleaned_hat_prev = state["cleaned_hat_prev"]
-        frame_prev = state["frame_prev"]; h_smooth = state["h_smooth"]
+        frame_prev = state["frame_prev"]
         
     # we need dwt to get Cc for the teacher loss
     dwt = model.core.dwt
@@ -112,10 +112,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
             g = r * cleaned_hat + (1 - r) * g_upd
 
         gates_list.append(r.mean().item())
-        
-        # apply temporal smoother to prevent flicker
-        g_smooth, h_smooth = model.temporal_smoother(g, h_smooth)
-        g_smooth = g_smooth.clamp(0.0, 1.0)
+
+        g_smooth = g.clamp(0.0, 1.0)
         cleaned_frames.append(g_smooth)
 
         if call_loss:
@@ -187,8 +185,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
                 'teacher_gain': teacher_gain_mean.item(),
             }
 
-        new_state = {"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
-                     "frame_prev": frame_prev, "h_smooth": h_smooth.detach() if h_smooth is not None else None}
+        new_state = {"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev, "frame_prev": frame_prev,}
 
         return MirageReturn(
             clean_img=cleaned, loss=loss, stats=stats, state=new_state
