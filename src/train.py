@@ -22,39 +22,45 @@ class MirageReturn:
     stats: dict = None
     state: dict = None
 
-# Add this helper function above your forward_pass
-def wiener_teacher_loss_fft(noisy_fft, clean_img, gain_hat, free, log_gain_clip=4.0, eps_lambda=0.05, min_rel_mag=0.1):
-    """New Wiener-regularized teacher gain loss."""
-    n = noisy_fft.detach()
-    c = fft2(clean_img).detach() # Assumes fft2 is in scope
+def wiener_teacher_loss_dtcwt(Gs_pred, Cn, Cc, eps_lambda=0.05, log_gain_clip=4.0):
+    total_loss = 0.0
+    active_count = 0
     
-    n_abs = n.abs()
-    free_w = free.detach().float()
-    free_mask = free_w > 0.5
-
-    if free_mask.any():
-        active_abs = n_abs[free_mask]
-        med_abs = active_abs.median()
-        min_mag = (min_rel_mag * med_abs).clamp_min(1e-8)
-        eps = (eps_lambda * active_abs.pow(2).median()).clamp_min(1e-12)
-    else:
-        min_mag = torch.tensor(1e-8, device=n.device)
-        eps = torch.tensor(1e-8, device=n.device)
-
-    valid = (n_abs >= min_mag).float()
-    w = free_w * valid
-    denom = w.sum().clamp_min(1.0)
-
-    with torch.no_grad():
-        D = n_abs.pow(2) + eps
-        Gstar = c * torch.conj(n) / D
-        max_gain = torch.exp(torch.tensor(float(log_gain_clip), device=n.device))
-        gmag = Gstar.abs()
-        scale = torch.clamp(max_gain / (gmag + 1e-8), max=1.0)
-        Gstar = Gstar * scale
-
-    err = (gain_hat - Gstar).abs().pow(2)
-    return (err * w).sum() / denom
+    # Only apply heavy teacher loss to levels where DynamicSubbandNet ran (Level 0 & 1)
+    max_levels = min(2, len(Gs_pred))
+    
+    for level_idx in range(max_levels):
+        G_pred = Gs_pred[level_idx]
+        n = Cn[level_idx]
+        c = Cc[level_idx]
+        
+        n_abs = n.abs()
+        
+        # Exclude silent coefficients
+        min_mag = 1e-4
+        valid = (n_abs >= min_mag).float()
+        w = valid
+        denom = w.sum().clamp_min(1.0)
+        
+        # Adaptive Wiener floor
+        eps = (eps_lambda * n_abs.pow(2).median()).clamp_min(1e-12)
+        
+        with torch.no_grad():
+            D = n_abs.pow(2) + eps
+            Gstar = c * torch.conj(n) / D
+            
+            # clip oracle gain magnitude
+            max_gain = torch.exp(torch.tensor(float(log_gain_clip), device=n.device))
+            gmag = Gstar.abs()
+            scale = torch.clamp(max_gain / (gmag + 1e-8), max=1.0)
+            Gstar = Gstar * scale
+        
+        # direct complex gain L2
+        err = (G_pred - Gstar).abs().pow(2)
+        total_loss += (err * w).sum() / denom
+        active_count += 1
+    
+    return total_loss / max(active_count, 1)
 
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
@@ -85,7 +91,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
 
     for t in range(T):
         frame = noisy_batch[:, t].to(device, non_blocking=True).float() / 255.0
-        clean = clean_batch[:, t].to(device, non_blocking=True).float() / 255.0
+        if call_loss:
+            clean = clean_batch[:, t].to(device, non_blocking=True).float() / 255.0
 
         # spatial change detector (for refresh gate / updater)
         z = torch.abs(frame - frame_prev) if frame_prev is not None else torch.zeros_like(frame)
@@ -164,7 +171,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         # lambda_quality is the dual variable for the quality constraint below
         loss = (
             recon_mean                                                    # routed output, end-to-end (trains updater+router as before)
-            teacher_gain_mean                                             # Wiener gain loss
+            + teacher_gain_mean                                             # Wiener gain loss
             + 0.01 * avg_r                                                # routing penalty
             + lambda_quality * quality_gap                                # Lagrangian
         )
@@ -194,37 +201,20 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     return MirageReturn(clean_img=cleaned)
 
 def plot_final_results(cleaned_img, original_img, noisy_img):
-    _, ax = plt.subplots(2, 3, figsize=(18, 12))
-
-    if torch.is_complex(cleaned_img):
-        cleaned_img = cleaned_img.real
+    _, ax = plt.subplots(1, 3, figsize=(18, 6))
 
     cleaned_img = torch.clip(cleaned_img, 0, 1)
-    
-    cleaned_img_fft_mag = torch.log(torch.abs(fft2(cleaned_img)) + 1e-8)
-    original_img_fft_mag = torch.log(torch.abs(fft2(original_img)) + 1e-8)
-    noisy_img_fft_mag = torch.log(torch.abs(fft2(noisy_img)) + 1e-8)
 
-    # the images
-    ax[0, 0].imshow(cleaned_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
-    ax[0, 1].imshow(original_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
-    ax[0, 2].imshow(noisy_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
+    ax[0].imshow(cleaned_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
+    ax[1].imshow(original_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
+    ax[2].imshow(noisy_img[0, 0].permute(1, 2, 0).detach().cpu().numpy())
 
-    # the ffts    
-    ax[1, 0].imshow(cleaned_img_fft_mag[0, 0].permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
-    ax[1, 1].imshow(original_img_fft_mag[0, 0].permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
-    ax[1, 2].imshow(noisy_img_fft_mag[0, 0].permute(1, 2, 0).detach().cpu().numpy(), cmap='gray')
+    for a in ax:
+        a.axis("off")
 
-    for row in ax:
-        for a in row: 
-            a.axis("off")
-
-    ax[0, 0].set_title("Cleaned Image")
-    ax[0, 1].set_title("Original Clean Image")
-    ax[0, 2].set_title("Noisy Image")
-    ax[1, 0].set_title("Cleaned Image FFT")
-    ax[1, 1].set_title("Original Clean Image FFT")
-    ax[1, 2].set_title("Noisy Image FFT")
+    ax[0].set_title("Cleaned Image")
+    ax[1].set_title("Original Clean Image")
+    ax[2].set_title("Noisy Image")
 
     plt.savefig("compare.png")
     plt.close()
@@ -403,7 +393,7 @@ def train():
                 f"Epoch {epoch} | Loss: {smoothed_loss:.5f} | "
                 f"recon: {smoothed_stats['recon']:.5f} | "
                 f"recon_hat: {smoothed_stats['recon_hat']:.5f} | "
-                f"t_mag: {smoothed_stats['teacher_mag']:.4f} | "
+                f"t_gain: {smoothed_stats['teacher_gain']:.4f} | "
                 f"t_ph: {smoothed_stats['teacher_phase']:.4f} | "
                 f"avg_r: {smoothed_stats['avg_r']:.3f} | "
                 f"quality_ratio: {smoothed_stats['quality_ratio']:.4f} | "
@@ -419,12 +409,6 @@ def train():
         model.eval()
         with torch.no_grad():
             for i, (clean_img, noisy_img) in enumerate(val_dataset):
-
-                if clean_img is None:
-                    continue
-
-                clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
-                noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
 
                 output = forward_pass(noisy_img.to(dtype), None, model.module, device, call_loss=False)
                 cleaned_img = output.clean_img

@@ -303,7 +303,6 @@ class StreamingMirageNet(nn.Module):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def reset(self):
-        self.h_smooth = None
         self.g_prev = None
         self.frame_prev = None
 
@@ -331,9 +330,8 @@ class StreamingMirageNet(nn.Module):
             delta, M = self.updater(z, self.g_prev)
             g = self.g_prev + M * delta
 
-        g_smooth, self.h_smooth = self.temporal_smoother(g, self.h_smooth)
-        g_smooth = g_smooth.clamp(0.0, 1.0)
+        g = g.clamp(0.0, 1.0)
 
-        self.g_prev = g_smooth
+        self.g_prev = g
         self.frame_prev = frame
         return g_smooth, r
