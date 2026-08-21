@@ -334,4 +334,4 @@ class StreamingMirageNet(nn.Module):
 
         self.g_prev = g
         self.frame_prev = frame
-        return g_smooth, r
+        return g, r

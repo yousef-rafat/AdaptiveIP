@@ -171,13 +171,16 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         # lambda_quality is the dual variable for the quality constraint below
         loss = (
             recon_mean                                                    # routed output, end-to-end (trains updater+router as before)
-            + teacher_gain_mean                                             # Wiener gain loss
+            + teacher_gain_mean                                           # Wiener gain loss
             + 0.01 * avg_r                                                # routing penalty
             + lambda_quality * quality_gap                                # Lagrangian
         )
 
         with torch.no_grad():
-            psnr = -10 * torch.log10(((cleaned - clean_batch) ** 2).mean()).item()
+            clean_for_psnr = clean_batch.to(device).float() / 255.0
+            psnr = -10 * torch.log10(
+                ((cleaned - clean_for_psnr) ** 2).mean().clamp_min(1e-12)
+            ).item()
 
             stats = {
                 'recon': recon_mean.item(),
@@ -336,7 +339,8 @@ def train():
 
         for i, (clean_img, noisy_img) in enumerate(dataset):
 
-            total_steps = 30 * len(dataset) # thirty epochs
+            teacher_decay_epochs = 15
+            total_steps = teacher_decay_epochs * len(dataset)
             current_step = (epoch - 1) * len(dataset) + i
             teacher_prob = max(0.0, 1.0 - current_step / total_steps)
 
@@ -345,6 +349,7 @@ def train():
             state = None
             optimizer.zero_grad()
 
+            chunk_recons, chunk_recon_hats = [], []
             for s, t0 in enumerate(range(0, T, CHUNK)):
                 seg_n = noisy_img[:, t0:t0 + CHUNK]
                 seg_c = clean_img[:, t0:t0 + CHUNK]
@@ -358,16 +363,29 @@ def train():
                                           lambda_quality=lambda_quality,
                                           quality_tol=quality_tol)
                     state = output.state
+                    chunk_recons.append(output.stats['recon'])
+                    chunk_recon_hats.append(output.stats['recon_hat'])
                     (output.loss / n_seg).backward() 
 
             is_step = ((i + 1) % accum_grad) == 0
             if is_step:
+                # force synchronization because we pass model.module in forward_pass
+                for param in model.module.parameters():
+                    if param.grad is not None:
+                        dist.all_reduce(param.grad, op=dist.ReduceOp.SUM)
+                        param.grad /= world_size
+
                 optimizer.step()
                 optimizer.zero_grad()
 
                 # update the dual variable from the quality constraint
+                # make quality gap be calculated over the whole video instead of the last chunk
+                video_recon = sum(chunk_recons) / len(chunk_recons)
+                video_recon_hat = sum(chunk_recon_hats) / len(chunk_recon_hats)
+                video_quality_gap = (video_recon / (video_recon_hat + 1e-8)) - (1.0 + quality_tol)
+
                 quality_gap = torch.tensor(
-                    output.stats["quality_gap"], device=device, dtype=torch.float32
+                    video_quality_gap, device=device, dtype=torch.float32
                 )
 
                 # average the constraint across all DDP workers so every worker
@@ -379,6 +397,9 @@ def train():
                                    + (1.0 - quality_gap_ema_decay) * quality_gap.item())
 
                 lambda_quality = max(0.0, lambda_quality + lambda_lr * quality_gap_ema)
+
+                output.stats['quality_ratio'] = video_quality_ratio
+                output.stats['quality_gap'] = video_quality_gap
 
             if smoothed_loss is None:
                 smoothed_loss = output.loss.detach().item() * accum_grad
@@ -394,7 +415,6 @@ def train():
                 f"recon: {smoothed_stats['recon']:.5f} | "
                 f"recon_hat: {smoothed_stats['recon_hat']:.5f} | "
                 f"t_gain: {smoothed_stats['teacher_gain']:.4f} | "
-                f"t_ph: {smoothed_stats['teacher_phase']:.4f} | "
                 f"avg_r: {smoothed_stats['avg_r']:.3f} | "
                 f"quality_ratio: {smoothed_stats['quality_ratio']:.4f} | "
                 f"quality_gap: {smoothed_stats['quality_gap']:.4f} | "
