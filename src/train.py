@@ -56,7 +56,7 @@ def wiener_teacher_loss_dtcwt(Gs_pred, Cn, Cc, eps_lambda=0.05, log_gain_clip=4.
 
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
-                 lambda_quality=1.0, quality_tol=0.01, teacher_prob=0.0):
+                 lambda_quality=1.0, lambda_budget=0.05, quality_tol=0.01, teacher_prob=0.0):
     LOG_GAIN_CLIP = 4.0
 
     if noisy_batch.dim() == 4:
@@ -66,6 +66,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     B, T, C, H, W = noisy_batch.shape
 
     recon = budget = 0.0
+    budget_count = 0
     cleaned_frames = []
     gates_list = []
 
@@ -152,7 +153,10 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
 
         if call_loss:
             recon  = recon + F.l1_loss(g_smooth, all_clean[:, t])
-            budget = budget + r.mean()
+            # only count P-frame decisions in budget (exclude forced first frame)
+            if g_prev is not None:
+                budget = budget + r.mean()
+                budget_count += 1
 
         # advance both caches so the next frame can choose teacher vs own
         g_prev            = g_smooth.detach()
@@ -163,7 +167,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
 
     if call_loss:
         recon_mean = recon / T
-        avg_r      = budget / T
+        avg_r      = budget / max(budget_count, 1)
 
         # quality constraint:
         # the routed system should stay within quality_tol of the teacher
@@ -171,18 +175,23 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         # relative form is used so the tolerance scales with the difficulty
         # of the current sequence instead of depending on the absolute loss
         quality_ratio = recon_mean / (recon_hat_mean.detach() + 1e-8)
-        quality_gap   = quality_ratio - (1.0 + quality_tol)
+        quality_gap = quality_ratio - (1.0 + quality_tol)
+        quality_violation = torch.relu(quality_gap)
+
+        target_r = 0.25
+        budget_gap = avg_r - target_r
 
         # primal objective:
         #   1. keep the teacher branch itself good
         #   2. use as few I-frames as possible
         #
-        # lambda_quality is the dual variable for the quality constraint below
+        # lambda_quality is the dual variable for the quality constraint
+        # lambda_budget is the dual variable for the routing budget constraint
         loss = (
-            recon_mean                                                    # routed output, end-to-end
-            + 0.001 * teacher_gain_mean                                    # Wiener gain loss
-            + 0.01 * avg_r                                                       # routing penalty
-            + lambda_quality * quality_gap                                # Lagrangian
+            recon_mean                                        # image reconstruction loss
+            + 0.001 * teacher_gain_mean                       # wiener gain loss
+            + lambda_quality * quality_violation              # quality constraint (ReLU)
+            + lambda_budget * budget_gap                      # routing budget constraint
         )
 
         with torch.no_grad():
@@ -196,9 +205,11 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
                 'recon_hat': recon_hat_mean.item(),
                 'budget': avg_r.item(),
                 'avg_r': avg_r.item(),
+                'budget_gap': budget_gap.item(),
                 'quality_ratio': quality_ratio.item(),
                 'quality_gap': quality_gap.item(),
                 'lambda_quality': lambda_quality,
+                'lambda_budget': lambda_budget,
                 'psnr': psnr,
                 'teacher_prob': teacher_prob,
                 'teacher_gain': teacher_gain_mean.item(),
@@ -321,16 +332,25 @@ def train():
 
     quality_tol = 0.005
 
-    # for the lagrangian multipler
+    # for the quality lagrangian multiplier
     lambda_quality = 0.1
 
-    # dual update rate
-    lambda_lr = 0.05
+    # for the routing budget lagrangian multiplier
+    lambda_budget = 0.1
+    target_r = 0.25
 
-    # keep a small EMA of the constraint so the dual variable does not react
+    # dual update rates
+    quality_lr = 0.05
+    budget_lr = 0.05
+
+    # keep a small EMA of the constraints so the dual variables do not react
     # violently to individual videos
     quality_gap_ema = 0.0
-    quality_gap_ema_decay = 0.9
+    budget_gap_ema = 0.0
+    ema_decay = 0.9
+
+    # teacher forcing schedule
+    teacher_decay_epochs = 3
 
     if local_rank == 0:
         print("started training")
@@ -347,12 +367,10 @@ def train():
 
         train_sampler.set_epoch(epoch)
 
-        for i, (clean_img, noisy_img) in enumerate(dataset):
+        # epoch-based teacher forcing: reaches 0 by epoch 3
+        teacher_prob = max(0.0, 1.0 - (epoch - 1) / float(teacher_decay_epochs))
 
-            teacher_decay_epochs = 15
-            total_steps = teacher_decay_epochs * len(dataset)
-            current_step = (epoch - 1) * len(dataset) + i
-            teacher_prob = max(0.0, 1.0 - current_step / total_steps)
+        for i, (clean_img, noisy_img) in enumerate(dataset):
 
             T = noisy_img.shape[1]
             n_seg = max(1, math.ceil(T / CHUNK))
@@ -360,6 +378,7 @@ def train():
             optimizer.zero_grad()
 
             chunk_recons, chunk_recon_hats = [], []
+            chunk_avg_rs = []
             for s, t0 in enumerate(range(0, T, CHUNK)):
                 seg_n = noisy_img[:, t0:t0 + CHUNK]
                 seg_c = clean_img[:, t0:t0 + CHUNK]
@@ -371,10 +390,12 @@ def train():
                                           state=state, call_loss=True,
                                           teacher_prob=teacher_prob,
                                           lambda_quality=lambda_quality,
+                                          lambda_budget=lambda_budget,
                                           quality_tol=quality_tol)
                     state = output.state
                     chunk_recons.append(output.stats['recon'])
                     chunk_recon_hats.append(output.stats['recon_hat'])
+                    chunk_avg_rs.append(output.stats['avg_r'])
                     (output.loss / n_seg).backward() 
 
             is_step = ((i + 1) % accum_grad) == 0
@@ -388,38 +409,58 @@ def train():
                 optimizer.step()
                 optimizer.zero_grad()
 
-                # update the dual variable from the quality constraint
-                # make quality gap be calculated over the whole video instead of the last chunk
+                # update the dual variables from the constraints
+                # compute video-level metrics across all chunks
                 video_recon = sum(chunk_recons) / len(chunk_recons)
                 video_recon_hat = sum(chunk_recon_hats) / len(chunk_recon_hats)
+                video_avg_r = sum(chunk_avg_rs) / len(chunk_avg_rs)
 
                 video_quality_ratio = video_recon / (video_recon_hat + 1e-8)
                 video_quality_gap = video_quality_ratio - (1.0 + quality_tol)
+                video_budget_gap = video_avg_r - target_r
 
+                # uses the same dual variable on the next optimization step
+                # so every ddp worker get the same value
                 quality_gap = torch.tensor(
                     video_quality_gap, device=device, dtype=torch.float32
                 )
-
-                # average the constraint across all DDP workers so every worker
-                # uses the exact same dual variable on the next optimization step
                 dist.all_reduce(quality_gap, op=dist.ReduceOp.SUM)
                 quality_gap /= world_size
 
-                quality_gap_ema = (quality_gap_ema_decay * quality_gap_ema 
-                                   + (1.0 - quality_gap_ema_decay) * quality_gap.item())
+                quality_gap_ema = (ema_decay * quality_gap_ema 
+                                   + (1.0 - ema_decay) * quality_gap.item())
 
-                lambda_quality = max(0.0, lambda_quality + lambda_lr * quality_gap_ema)
+                lambda_quality = max(0.0, lambda_quality + quality_lr * quality_gap_ema)
 
+                # --- budget dual update
+                budget_gap = torch.tensor(
+                    video_budget_gap, device=device, dtype=torch.float32
+                )
+                dist.all_reduce(budget_gap, op=dist.ReduceOp.SUM)
+                budget_gap /= world_size
+
+                budget_gap_ema = (ema_decay * budget_gap_ema
+                                  + (1.0 - ema_decay) * budget_gap.item())
+
+                lambda_budget = max(0.0, lambda_budget + budget_lr * budget_gap_ema)
+
+                # override per-chunk stats with video-level stats
                 output.stats['quality_ratio'] = video_quality_ratio
                 output.stats['quality_gap'] = video_quality_gap
+                output.stats['avg_r'] = video_avg_r
+                output.stats['budget_gap'] = video_budget_gap
 
             if smoothed_loss is None:
                 smoothed_loss = output.loss.detach().item() * accum_grad
                 smoothed_stats = {k: v for k, v in output.stats.items()}
+                quality_gap_smoothed = output.stats['quality_gap']
+                budget_gap_smoothed = output.stats['budget_gap']
             else:
                 smoothed_loss = smoothed_loss * ema_loss + (1 - ema_loss) * output.loss.detach().item() * accum_grad
                 for k in smoothed_stats:
                     smoothed_stats[k] = smoothed_stats[k] * ema_loss + (1 - ema_loss) * output.stats[k]
+                quality_gap_smoothed = quality_gap_smoothed * ema_loss + (1 - ema_loss) * output.stats['quality_gap']
+                budget_gap_smoothed = budget_gap_smoothed * ema_loss + (1 - ema_loss) * output.stats['budget_gap']
 
         if local_rank == 0:
             print(
@@ -429,10 +470,12 @@ def train():
                 f"t_gain: {smoothed_stats['teacher_gain']:.4f} | "
                 f"avg_r: {smoothed_stats['avg_r']:.3f} | "
                 f"quality_ratio: {smoothed_stats['quality_ratio']:.4f} | "
-                f"quality_gap: {smoothed_stats['quality_gap']:.4f} | "
-                f"lambda: {lambda_quality:.4f} | "
+                f"quality_gap: {quality_gap_smoothed:.4f} | "
+                f"budget_gap: {budget_gap_smoothed:.4f} | "
+                f"λq: {lambda_quality:.4f} | "
+                f"λb: {lambda_budget:.4f} | "
                 f"PSNR: {smoothed_stats['psnr']:.2f} dB | "
-                f"teacher_prob: {smoothed_stats['teacher_prob']:.2f}",
+                f"teacher_prob: {teacher_prob:.2f}",
                 flush=True
             )
         scheduler.step()
@@ -482,9 +525,9 @@ def train():
                 save_file(model.module.state_dict(), "model_best.safetensors")
 
     if local_rank == 0:
-        plot_final_results(cleaned_img, clean_img, noisy_img)
         save_file(model.module.state_dict(), "model.safetensors")
         torch.save({'epoch': epoch, 'optimizer_state': optimizer.state_dict(),}, "optimizer_checkpoint.pt")
+        plot_final_results(output.clean_img, clean_img, noisy_img)
 
     dist.destroy_process_group()
 

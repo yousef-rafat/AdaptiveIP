@@ -117,7 +117,7 @@ class DynamicSubbandNet(nn.Module):
         B, C, H, W = Fr.shape
         T = self.tile_size
         
-        # Pad to make divisible by tile_size
+        # pad to make divisible by tile_size
         pad_h = (T - H % T) % T
         pad_w = (T - W % T) % T
         if pad_h > 0 or pad_w > 0:
@@ -134,7 +134,7 @@ class DynamicSubbandNet(nn.Module):
         Fr_tiles = Fr_padded.view(B, C, H_t, T, W_t, T).permute(0, 2, 4, 1, 3, 5).contiguous().view(-1, C, T, T)
         Fi_tiles = Fi_padded.view(B, C, H_t, T, W_t, T).permute(0, 2, 4, 1, 3, 5).contiguous().view(-1, C, T, T)
         
-        # 1. HARD ROUTING: Find most energetic tiles
+        # hard routing: Find most energetic tiles
         with torch.no_grad():
             mag = torch.sqrt(Fr_tiles**2 + Fi_tiles**2 + 1e-8)
             tile_energy = mag.mean(dim=(1, 2, 3))
@@ -142,11 +142,11 @@ class DynamicSubbandNet(nn.Module):
             k = max(1, int(num_tiles * self.active_ratio))
             _, active_idx = torch.topk(tile_energy, k)
         
-        # 2. GATHER: Only process active tiles (saves ~75% compute)
+        # only process active tiles
         Fr_active = Fr_tiles[active_idx]
         Fi_active = Fi_tiles[active_idx]
         
-        # 3. HEAVY COMPUTATION: Run network only on active tiles
+        # run network only on active tiles while ignoring the others
         with torch.autocast(device_type=Fr.device.type, enabled=self.training):
             H_out = F.gelu(self.norm(self.embed(torch.cat([Fr_active, Fi_active], dim=1))))
             Hr, Hi = torch.chunk(H_out, 2, dim=1)
@@ -160,33 +160,29 @@ class DynamicSubbandNet(nn.Module):
         dr = d[:, :self.in_ch].float()
         di = d[:, self.in_ch:].float()
         
-        # 4. SOFT MASK: Apply inside active tiles for smooth blending
+        # applying soft mask inside active tiles for smooth blending
         mask = self.mask_net(torch.cat([Fr_active, Fi_active], dim=1)).float()
         G_real_active = 1.0 + mask * self.alpha * torch.tanh(dr)
         G_imag_active = mask * self.alpha * torch.tanh(di)
         
-        # 5. SCATTER: Put results back (inactive tiles stay identity)
+        # put results back (inactive tiles stay identity)
         G_real_tiles = torch.ones_like(Fr_tiles)
         G_imag_tiles = torch.zeros_like(Fi_tiles)
         
         G_real_tiles[active_idx] = G_real_active
         G_imag_tiles[active_idx] = G_imag_active
         
-        # Reshape back to image
+        # reshape back to image
         G_real = G_real_tiles.view(B, H_t, W_t, C, T, T).permute(0, 3, 1, 4, 2, 5).contiguous().view(B, C, H_pad, W_pad)
         G_imag = G_imag_tiles.view(B, H_t, W_t, C, T, T).permute(0, 3, 1, 4, 2, 5).contiguous().view(B, C, H_pad, W_pad)
         
-        # Remove padding
+        # remove padding
         if pad_h > 0 or pad_w > 0:
             G_real = G_real[:, :, :H, :W]
             G_imag = G_imag[:, :, :H, :W]
             
         return torch.complex(G_real, G_imag)
 
-
-# ============================================================
-# DTCWT RATIO CORE
-# ============================================================
 class MirageNet(nn.Module):
     def __init__(self, in_ch=3, base=32, num_blocks=4, alpha=4.0, levels=3, 
                  use_checkpoint=True, tile_size=64, active_ratio=0.25):
