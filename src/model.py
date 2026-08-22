@@ -2,12 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
-from pytorch_wavelets import DTCWTForward, DTCWTInverse
+from dtcwt import DTCWTForward, DTCWTInverse
 
-
-# ============================================================
 # DTCWT LAYOUT HELPERS
-# ============================================================
 def canon_y(y):
     s = tuple(y.shape)
     if y.is_complex() and s[-1] == 6: return torch.stack([y.real, y.imag], dim=-2), ("cx",)
@@ -209,7 +206,7 @@ class MirageNet(nn.Module):
         
         self.low_gain = nn.Parameter(torch.zeros(1, in_ch, 1, 1))
         self.coarse_gains = nn.ParameterList([
-            nn.Parameter(torch.zeros(1, in_ch, 1, 1, 1, 1)) for _ in range(levels - 2)
+            nn.Parameter(torch.zeros(1, in_ch, 1, 1, 1)) for _ in range(levels - 2)
         ])
 
     def forward(self, frame):
@@ -224,7 +221,7 @@ class MirageNet(nn.Module):
 
             c = y2c(yc)
             
-            if level_idx < 2:
+            if level_idx < 1:
                 # HEAVY PROCESSING: Finest two levels with Dynamic Routing
                 G_list = []
                 for o in range(6):

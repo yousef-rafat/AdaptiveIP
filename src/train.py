@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 from dataset_synth import MirageDataset
 from safetensors.torch import save_file, load_file
-from model import StreamingMirageNet, canon_y, y2c, wiener_teacher_loss_dtcwt
+from model import StreamingMirageNet, canon_y, y2c
 
 @dataclass
 class MirageReturn:
@@ -23,44 +23,36 @@ class MirageReturn:
     state: dict = None
 
 def wiener_teacher_loss_dtcwt(Gs_pred, Cn, Cc, eps_lambda=0.05, log_gain_clip=4.0):
-    total_loss = 0.0
-    active_count = 0
-    
-    # Only apply heavy teacher loss to levels where DynamicSubbandNet ran (Level 0 & 1)
-    max_levels = min(2, len(Gs_pred))
-    
-    for level_idx in range(max_levels):
-        G_pred = Gs_pred[level_idx]
-        n = Cn[level_idx]
-        c = Cc[level_idx]
-        
-        n_abs = n.abs()
-        
-        # Exclude silent coefficients
-        min_mag = 1e-4
-        valid = (n_abs >= min_mag).float()
-        w = valid
-        denom = w.sum().clamp_min(1.0)
-        
-        # Adaptive Wiener floor
-        eps = (eps_lambda * n_abs.pow(2).median()).clamp_min(1e-12)
-        
-        with torch.no_grad():
-            D = n_abs.pow(2) + eps
-            Gstar = c * torch.conj(n) / D
-            
-            # clip oracle gain magnitude
-            max_gain = torch.exp(torch.tensor(float(log_gain_clip), device=n.device))
-            gmag = Gstar.abs()
-            scale = torch.clamp(max_gain / (gmag + 1e-8), max=1.0)
-            Gstar = Gstar * scale
-        
-        # direct complex gain L2
-        err = (G_pred - Gstar).abs().pow(2)
-        total_loss += (err * w).sum() / denom
-        active_count += 1
-    
-    return total_loss / max(active_count, 1)
+    """
+    Wiener-normalized teacher loss for DTCWT complex gains.
+    Hardcoded for process_levels=1 (Level 0 only).
+    """
+    G_pred = Gs_pred[0]
+    n      = Cn[0]
+    c      = Cc[0]
+
+    n_abs = n.abs()
+
+    # Exclude silent coefficients
+    min_mag = 1e-4
+    valid   = (n_abs >= min_mag).float()
+    w       = valid
+    denom   = w.sum().clamp_min(1.0)
+
+    # Adaptive Wiener floor
+    eps = (eps_lambda * n_abs.pow(2).median()).clamp_min(1e-12)
+
+    with torch.no_grad():
+        D     = n_abs.pow(2) + eps
+        Gstar = c * torch.conj(n) / D
+
+        max_gain = torch.exp(torch.tensor(float(log_gain_clip), device=n.device))
+        gmag     = Gstar.abs()
+        scale    = torch.clamp(max_gain / (gmag + 1e-8), max=1.0)
+        Gstar    = Gstar * scale
+
+    err = (G_pred - Gstar).abs().pow(2)
+    return (err * w).sum() / denom
 
 
 def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
@@ -73,8 +65,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
             clean_batch = clean_batch.unsqueeze(1)
     B, T, C, H, W = noisy_batch.shape
 
-    recon = recon_hat = budget = 0.0
-    teacher_gain_sum = 0.0
+    recon = budget = 0.0
     cleaned_frames = []
     gates_list = []
 
@@ -85,22 +76,53 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     else:
         g_prev = state["g_prev"]; cleaned_hat_prev = state["cleaned_hat_prev"]
         frame_prev = state["frame_prev"]
-        
-    # we need dwt to get Cc for the teacher loss
-    dwt = model.core.dwt
 
+    # ================================================================
+    # PHASE 1 — PARALLEL: batch all expensive per-frame operations
+    #           (DTCWT, subnet, inverse DTCWT, teacher DTCWT)
+    # ================================================================
+
+    # move + normalize the entire clip at once
+    all_frames = noisy_batch.to(device, non_blocking=True).float() / 255.0   # (B,T,C,H,W)
+    all_frames_flat = all_frames.view(B * T, C, H, W)                       # (B*T,C,H,W)
+
+    # one batched core call replaces T sequential calls
+    all_cleaned_hat, all_Gs, all_Cn = model.core(all_frames_flat)           # (B*T,C,H,W)
+    all_cleaned_hat = all_cleaned_hat.view(B, T, C, H, W)
+
+    if call_loss:
+        all_clean = clean_batch.to(device, non_blocking=True).float() / 255.0
+
+        # teacher reconstruction quality — batched L1, no loop needed
+        recon_hat_mean = F.l1_loss(all_cleaned_hat, all_clean)
+
+        # batched teacher DTCWT on clean frames (one call instead of T)
+        dwt = model.core.dwt
+        all_clean_flat = all_clean.view(B * T, C, H, W)
+        with torch.no_grad():
+            yl_c_all, yh_c_all = dwt(all_clean_flat)
+            Cc_all = []
+            for y_c in yh_c_all:
+                yc_c, _ = canon_y(y_c)
+                Cc_all.append(y2c(yc_c))
+
+        # batched Wiener gain loss over all B*T frames at once
+        teacher_gain_mean = wiener_teacher_loss_dtcwt(
+            Gs_pred=all_Gs, Cn=all_Cn, Cc=Cc_all,
+            eps_lambda=0.05, log_gain_clip=LOG_GAIN_CLIP,
+        )
+
+    # ================================================================
+    # I/P routing logic (serial)
     for t in range(T):
-        frame = noisy_batch[:, t].to(device, non_blocking=True).float() / 255.0
-        if call_loss:
-            clean = clean_batch[:, t].to(device, non_blocking=True).float() / 255.0
+        frame       = all_frames[:, t]
+        cleaned_hat = all_cleaned_hat[:, t]
 
         # spatial change detector (for refresh gate / updater)
         z = torch.abs(frame - frame_prev) if frame_prev is not None else torch.zeros_like(frame)
         r = model.gate(z)
 
         # I-frame teacher: full-res DTCWTRatioCore
-        cleaned_hat, Gs, Cn = model.core(frame)
-
         if g_prev is None:
             # first frame is always an I-frame
             _ = model.updater(z, cleaned_hat)
@@ -124,37 +146,19 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         cleaned_frames.append(g_smooth)
 
         if call_loss:
-            recon = recon + F.l1_loss(g_smooth, clean)
-            recon_hat = recon_hat + F.l1_loss(cleaned_hat, clean)
-
-            # Wiener-normalized teacher objective
-            with torch.no_grad():
-                yl_c, yh_c = dwt(clean)
-                Cc = []
-                for y_c in yh_c:
-                    yc_c, _ = canon_y(y_c)
-                    Cc.append(y2c(yc_c))
-            
-            teacher_gain = wiener_teacher_loss_dtcwt(
-                Gs_pred=Gs, Cn=Cn, Cc=Cc,
-                eps_lambda=0.05, log_gain_clip=LOG_GAIN_CLIP,
-            )
-            teacher_gain_sum += teacher_gain
-
+            recon  = recon + F.l1_loss(g_smooth, all_clean[:, t])
             budget = budget + r.mean()
 
         # advance both caches so the next frame can choose teacher vs own
-        g_prev = g_smooth.detach()
-        cleaned_hat_prev = cleaned_hat.detach()
-        frame_prev = frame.detach()
+        g_prev            = g_smooth.detach()
+        cleaned_hat_prev  = cleaned_hat.detach()
+        frame_prev        = frame.detach()
 
     cleaned = torch.stack(cleaned_frames, dim=1)
 
     if call_loss:
         recon_mean = recon / T
-        recon_hat_mean = recon_hat / T
-        teacher_gain_mean = teacher_gain_sum / T
-        avg_r = budget / T
+        avg_r      = budget / T
 
         # quality constraint:
         # the routed system should stay within quality_tol of the teacher
@@ -162,7 +166,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         # relative form is used so the tolerance scales with the difficulty
         # of the current sequence instead of depending on the absolute loss
         quality_ratio = recon_mean / (recon_hat_mean.detach() + 1e-8)
-        quality_gap = quality_ratio - (1.0 + quality_tol)
+        quality_gap   = quality_ratio - (1.0 + quality_tol)
 
         # primal objective:
         #   1. keep the teacher branch itself good
@@ -170,7 +174,7 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         #
         # lambda_quality is the dual variable for the quality constraint below
         loss = (
-            recon_mean                                                    # routed output, end-to-end (trains updater+router as before)
+            recon_mean                                                    # routed output, end-to-end
             + teacher_gain_mean                                           # Wiener gain loss
             + 0.01 * avg_r                                                # routing penalty
             + lambda_quality * quality_gap                                # Lagrangian
@@ -195,7 +199,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
                 'teacher_gain': teacher_gain_mean.item(),
             }
 
-        new_state = {"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev, "frame_prev": frame_prev,}
+        new_state = {"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
+                     "frame_prev": frame_prev}
 
         return MirageReturn(
             clean_img=cleaned, loss=loss, stats=stats, state=new_state
@@ -326,7 +331,7 @@ def train():
         print("started training")
         print(f"model size: {model.module.count_parameters()}")
 
-    CHUNK = 4
+    CHUNK = 8
     for epoch in range(1, num_epochs + 1):
         if local_rank == 0:
             print(f"Epoch: {epoch}")
@@ -382,7 +387,9 @@ def train():
                 # make quality gap be calculated over the whole video instead of the last chunk
                 video_recon = sum(chunk_recons) / len(chunk_recons)
                 video_recon_hat = sum(chunk_recon_hats) / len(chunk_recon_hats)
-                video_quality_gap = (video_recon / (video_recon_hat + 1e-8)) - (1.0 + quality_tol)
+
+                video_quality_ratio = video_recon / (video_recon_hat + 1e-8)
+                video_quality_gap = video_quality_ratio - (1.0 + quality_tol)
 
                 quality_gap = torch.tensor(
                     video_quality_gap, device=device, dtype=torch.float32
@@ -436,7 +443,9 @@ def train():
                 val_loss += F.l1_loss(cleaned_img.real, clean_img.squeeze(1).to(device=device, dtype=dtype)).item()
 
                 if not noop_calc_done:
-                    noop_val_loss += F.l1_loss(noisy_img.to(device), clean_img.to(device)).item()
+                    noisy_img = noisy_batch.to(device, non_blocking=True).float() / 255.0
+                    clean_img = clean_batch.to(device, non_blocking=True).float() / 255.0
+                    noop_val_loss += F.l1_loss(noisy_img, clean_img).item()
 
                 if i == num_of_vals - 1:
                     break
