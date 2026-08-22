@@ -322,7 +322,7 @@ class MirageDataset(torch.utils.data.Dataset):
             self._turbo = turbojpeg.TurboJPEG()
         return self._turbo
 
-    def _load_and_crop(self, clean_bytes, noise_bytes, idx=None, crop=True):
+    def _load_and_crop(self, clean_bytes, noise_bytes, idx=None, crop=True, central_crop: tuple = (512, 1024)):
         turbo_jpeg = self._get_turbo()
 
         if isinstance(clean_bytes, str):
@@ -338,8 +338,8 @@ class MirageDataset(torch.utils.data.Dataset):
 
         c_np, n_np = None, None
 
+        MCU = 16
         if w >= self.size and h >= self.size and crop:
-            MCU = 16
             found = False
             saved = self._load_saved_coords(idx)
 
@@ -368,19 +368,30 @@ class MirageDataset(torch.utils.data.Dataset):
                 n_np = np.array(turbo_decode(turbo_jpeg.crop(noise_bytes, x, y, self.size, self.size)))
 
         else:
-            c_np = np.array(turbo_decode(clean_bytes))
-            n_np = np.array(turbo_decode(noise_bytes))
+            target_h, target_w = central_crop
+            sh = ((h - target_h) // 2 // MCU) * MCU
+            sw = ((w - target_w) // 2 // MCU) * MCU
+            
+            c_np = np.array(turbo_decode(turbo_jpeg.crop(clean_bytes, sw, sh, target_w, target_h)))
+            n_np = np.array(turbo_decode(turbo_jpeg.crop(noise_bytes, sw, sh, target_w, target_h)))
 
         return c_np, n_np
 
     def _load_and_crop_video(self, idx):
-        # -> [(clean, moire), ...]
         frames = list(self.file_paths[idx][0])
-    
-        clean_frames, moire_frames = [], []
-        for clean_path, moire_path in frames:
+        
+        def load_pair(paths):
+            clean_path, moire_path = paths
             c, m = self._load_and_crop(clean_path, moire_path, crop=False)
-            clean_frames.append(torch.from_numpy(c)); moire_frames.append(torch.from_numpy(m))
+            return torch.from_numpy(c), torch.from_numpy(m)
+        
+        # Read all frames in parallel instead of sequentially
+        with ThreadPoolExecutor(max_workers=min(8, len(frames))) as pool:
+            results = list(pool.map(load_pair, frames))
+        
+        clean_frames = [r[0] for r in results]
+        moire_frames = [r[1] for r in results]
+        
         return torch.stack(clean_frames), torch.stack(moire_frames)
     
     def handle_data(self, idx, crop=True):

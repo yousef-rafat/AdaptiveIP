@@ -83,15 +83,20 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
     # ================================================================
 
     # move + normalize the entire clip at once
-    all_frames = noisy_batch.to(device, non_blocking=True).float() / 255.0   # (B,T,C,H,W)
-    all_frames_flat = all_frames.view(B * T, C, H, W)                       # (B*T,C,H,W)
+    all_frames = noisy_batch.to(device, non_blocking=True)
+    if all_frames.max() > 1.5:
+        all_frames = all_frames.float() / 255.0
+
+    all_frames_flat = all_frames.view(B * T, C, H, W)
 
     # one batched core call replaces T sequential calls
-    all_cleaned_hat, all_Gs, all_Cn = model.core(all_frames_flat)           # (B*T,C,H,W)
+    all_cleaned_hat, all_Gs, all_Cn = model.core(all_frames_flat)
     all_cleaned_hat = all_cleaned_hat.view(B, T, C, H, W)
 
     if call_loss:
-        all_clean = clean_batch.to(device, non_blocking=True).float() / 255.0
+        all_clean = clean_batch.to(device, non_blocking=True)
+        if all_clean.max() > 1.5:
+            all_clean = all_clean.float() / 255.0
 
         # teacher reconstruction quality — batched L1, no loop needed
         recon_hat_mean = F.l1_loss(all_cleaned_hat, all_clean)
@@ -175,8 +180,8 @@ def forward_pass(noisy_batch, clean_batch, model, device, state=None, call_loss=
         # lambda_quality is the dual variable for the quality constraint below
         loss = (
             recon_mean                                                    # routed output, end-to-end
-            + teacher_gain_mean                                           # Wiener gain loss
-            + 0.01 * avg_r                                                # routing penalty
+            + 0.001 * teacher_gain_mean                                    # Wiener gain loss
+            + 0.01 * avg_r                                                       # routing penalty
             + lambda_quality * quality_gap                                # Lagrangian
         )
 
@@ -298,11 +303,11 @@ def train():
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
     val_sampler = torch.utils.data.distributed.DistributedSampler(val_dataset, shuffle=False, seed=42)
 
-    dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True }
+    dataset_args = {"pin_memory":True, "num_workers":4, "persistent_workers": True, "prefetch_factor": 4}
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size = 1, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size = 1, sampler=val_sampler, generator=generator)
 
-    num_epochs = 30
+    num_epochs = 7
     optimizer = SOAP(split_decay(model, weight_decay=1e-3, lr=1e-3))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs + 5)
     optimizer.state.clear()
@@ -437,15 +442,29 @@ def train():
         with torch.no_grad():
             for i, (clean_img, noisy_img) in enumerate(val_dataset):
 
-                output = forward_pass(noisy_img.to(dtype), None, model.module, device, call_loss=False)
-                cleaned_img = output.clean_img
+                T = clean_img.shape[1]
 
-                val_loss += F.l1_loss(cleaned_img.real, clean_img.squeeze(1).to(device=device, dtype=dtype)).item()
+                clean_img = clean_img.to(device, non_blocking=True).float() / 255.0
+                noisy_img = noisy_img.to(device, non_blocking=True).float() / 255.0
 
                 if not noop_calc_done:
-                    noisy_img = noisy_batch.to(device, non_blocking=True).float() / 255.0
-                    clean_img = clean_batch.to(device, non_blocking=True).float() / 255.0
                     noop_val_loss += F.l1_loss(noisy_img, clean_img).item()
+
+                state = None
+                for t0 in range(0, T, CHUNK):
+                    seg_n = noisy_img[:, t0:t0 + CHUNK]
+
+                    output = forward_pass(
+                        seg_n, None, model.module, device,
+                        state=state, call_loss=False,
+                    )
+                    state = output.state
+                    cleaned_chunk = output.clean_img
+
+                    val_loss += F.l1_loss(
+                        cleaned_chunk,
+                        clean_img[:, t0:t0 + CHUNK],
+                    ).item()
 
                 if i == num_of_vals - 1:
                     break
