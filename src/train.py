@@ -336,12 +336,12 @@ def train():
     lambda_quality = 0.1
 
     # for the routing budget lagrangian multiplier
-    lambda_budget = 0.1
-    target_r = 0.25
+    lambda_budget = 0.05
+    target_r = 0.35
 
     # dual update rates
     quality_lr = 0.05
-    budget_lr = 0.05
+    budget_lr = 0.005
 
     # keep a small EMA of the constraints so the dual variables do not react
     # violently to individual videos
@@ -350,7 +350,7 @@ def train():
     ema_decay = 0.9
 
     # teacher forcing schedule
-    teacher_decay_epochs = 3
+    teacher_decay_epochs = 5
 
     if local_rank == 0:
         print("started training")
