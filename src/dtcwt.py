@@ -80,7 +80,7 @@ def make_interp_tables(axis_len, ha, hb, highpass):
 
 
 # --------------------------------------------------------------------------
-# Triton kernels
+# Triton kernels (forward)
 # --------------------------------------------------------------------------
 @triton.jit
 def sep_conv1d_kernel(
@@ -226,6 +226,143 @@ def interp_conv1d_kernel(
 
 
 # --------------------------------------------------------------------------
+# Triton kernels (backward). Each forward kernel above is a linear
+# gather-and-weighted-sum: y[i] = sum_t h[t]*x[idx(i,t)]. Its adjoint is an
+# atomic scatter-add of h[t]*grad_y[i] back into grad_x[idx(i,t)] -- same
+# index/weight-selection logic as the matching forward kernel, just with
+# tl.store replaced by tl.atomic_add (atomics are needed because symmetric
+# boundary reflection means several (i,t) pairs can map to the same j).
+# --------------------------------------------------------------------------
+@triton.jit
+def sep_conv1d_bwd_kernel(
+    grad_y_ptr, grad_x_ptr, idx_ptr, h_ptr,
+    AXIS_LEN, FREE_LEN,
+    stride_bc_gy, stride_ax_gy, stride_free_gy,
+    stride_bc_gx, stride_ax_gx, stride_free_gx,
+    FILT_LEN: tl.constexpr,
+    BLOCK_AX: tl.constexpr, BLOCK_FREE: tl.constexpr,
+):
+    pid_bc = tl.program_id(0)
+    pid_ax = tl.program_id(1)
+    pid_free = tl.program_id(2)
+
+    ax_offs = pid_ax * BLOCK_AX + tl.arange(0, BLOCK_AX)
+    free_offs = pid_free * BLOCK_FREE + tl.arange(0, BLOCK_FREE)
+    ax_mask = ax_offs < AXIS_LEN
+    free_mask = free_offs < FREE_LEN
+    mask2 = ax_mask[:, None] & free_mask[None, :]
+
+    gy_addrs = (grad_y_ptr + pid_bc * stride_bc_gy
+                + ax_offs[:, None] * stride_ax_gy
+                + free_offs[None, :] * stride_free_gy)
+    gy = tl.load(gy_addrs, mask=mask2, other=0.0).to(tl.float32)
+
+    for t in range(FILT_LEN):
+        idx = tl.load(idx_ptr + ax_offs + t, mask=ax_mask, other=0)
+        hval = tl.load(h_ptr + t)
+        contrib = hval * gy
+        gx_addrs = (grad_x_ptr + pid_bc * stride_bc_gx
+                    + idx[:, None] * stride_ax_gx
+                    + free_offs[None, :] * stride_free_gx)
+        tl.atomic_add(gx_addrs, contrib, mask=mask2)
+
+
+@triton.jit
+def decim_conv1d_bwd_kernel(
+    grad_y_ptr, grad_x_ptr, idx0_ptr, idx1_ptr, f0_ptr, f1_ptr,
+    AXIS_LEN_OUT, FREE_LEN,
+    stride_bc_gy, stride_ax_gy, stride_free_gy,
+    stride_bc_gx, stride_ax_gx, stride_free_gx,
+    FILT_LEN: tl.constexpr,
+    BLOCK_AX: tl.constexpr, BLOCK_FREE: tl.constexpr,
+):
+    pid_bc = tl.program_id(0)
+    pid_ax = tl.program_id(1)
+    pid_free = tl.program_id(2)
+
+    ax_offs = pid_ax * BLOCK_AX + tl.arange(0, BLOCK_AX)
+    free_offs = pid_free * BLOCK_FREE + tl.arange(0, BLOCK_FREE)
+    ax_mask = ax_offs < AXIS_LEN_OUT
+    free_mask = free_offs < FREE_LEN
+    mask2 = ax_mask[:, None] & free_mask[None, :]
+
+    j = ax_offs // 2
+    parity = ax_offs % 2
+    is0 = parity == 0
+    win = j * 2
+
+    gy_addrs = (grad_y_ptr + pid_bc * stride_bc_gy
+                + ax_offs[:, None] * stride_ax_gy
+                + free_offs[None, :] * stride_free_gy)
+    gy = tl.load(gy_addrs, mask=mask2, other=0.0).to(tl.float32)
+
+    for t in range(FILT_LEN):
+        i0 = tl.load(idx0_ptr + win + t, mask=ax_mask, other=0)
+        i1 = tl.load(idx1_ptr + win + t, mask=ax_mask, other=0)
+        idx = tl.where(is0, i0, i1)
+
+        fv0 = tl.load(f0_ptr + t)
+        fv1 = tl.load(f1_ptr + t)
+        fval = tl.where(is0, fv0, fv1)
+
+        contrib = fval[:, None] * gy
+        gx_addrs = (grad_x_ptr + pid_bc * stride_bc_gx
+                    + idx[:, None] * stride_ax_gx
+                    + free_offs[None, :] * stride_free_gx)
+        tl.atomic_add(gx_addrs, contrib, mask=mask2)
+
+
+@triton.jit
+def interp_conv1d_bwd_kernel(
+    grad_y_ptr, grad_x_ptr,
+    sel0_ptr, sel1_ptr, sel2_ptr, sel3_ptr,
+    f0_ptr, f1_ptr, f2_ptr, f3_ptr,
+    AXIS_LEN_OUT, FREE_LEN,
+    stride_bc_gy, stride_ax_gy, stride_free_gy,
+    stride_bc_gx, stride_ax_gx, stride_free_gx,
+    FILT_LEN: tl.constexpr,
+    BLOCK_AX: tl.constexpr, BLOCK_FREE: tl.constexpr,
+):
+    pid_bc = tl.program_id(0)
+    pid_ax = tl.program_id(1)
+    pid_free = tl.program_id(2)
+
+    ax_offs = pid_ax * BLOCK_AX + tl.arange(0, BLOCK_AX)
+    free_offs = pid_free * BLOCK_FREE + tl.arange(0, BLOCK_FREE)
+    ax_mask = ax_offs < AXIS_LEN_OUT
+    free_mask = free_offs < FREE_LEN
+    mask2 = ax_mask[:, None] & free_mask[None, :]
+
+    j = ax_offs // 4
+    k = ax_offs % 4
+
+    gy_addrs = (grad_y_ptr + pid_bc * stride_bc_gy
+                + ax_offs[:, None] * stride_ax_gy
+                + free_offs[None, :] * stride_free_gy)
+    gy = tl.load(gy_addrs, mask=mask2, other=0.0).to(tl.float32)
+
+    for t in range(FILT_LEN):
+        p = j + t
+        i0 = tl.load(sel0_ptr + p, mask=ax_mask, other=0)
+        i1 = tl.load(sel1_ptr + p, mask=ax_mask, other=0)
+        i2 = tl.load(sel2_ptr + p, mask=ax_mask, other=0)
+        i3 = tl.load(sel3_ptr + p, mask=ax_mask, other=0)
+        idx = tl.where(k == 0, i0, tl.where(k == 1, i1, tl.where(k == 2, i2, i3)))
+
+        fv0 = tl.load(f0_ptr + t)
+        fv1 = tl.load(f1_ptr + t)
+        fv2 = tl.load(f2_ptr + t)
+        fv3 = tl.load(f3_ptr + t)
+        fval = tl.where(k == 0, fv0, tl.where(k == 1, fv1, tl.where(k == 2, fv2, fv3)))
+
+        contrib = fval[:, None] * gy
+        gx_addrs = (grad_x_ptr + pid_bc * stride_bc_gx
+                    + idx[:, None] * stride_ax_gx
+                    + free_offs[None, :] * stride_free_gx)
+        tl.atomic_add(gx_addrs, contrib, mask=mask2)
+
+
+# --------------------------------------------------------------------------
 # Thin Python wrappers: axis in {2 ("col" / H), 3 ("row" / W)}
 # --------------------------------------------------------------------------
 _BLOCK_AX, _BLOCK_FREE = 32, 32
@@ -238,8 +375,178 @@ def _axis_strides(H, W, axis):
         return W, H, 1, W
 
 
+# ---- autograd.Function wrappers: forward launches the *_kernel above,
+# backward launches the matching *_bwd_kernel above. ----
+class _SepFilterFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, idx, hten, axis, H, W):
+        B, C, _, _ = x.shape
+        BC = B * C
+        xr = x.reshape(BC, H, W)
+        AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
+        stride_bc = H * W
+
+        y = torch.empty(BC, H, W, dtype=torch.float16, device=x.device)
+        grid = (BC, triton.cdiv(AXIS_LEN, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
+        sep_conv1d_kernel[grid](
+            xr, y, idx, hten,
+            AXIS_LEN, FREE_LEN,
+            stride_bc, stride_ax, stride_free,
+            stride_bc, stride_ax, stride_free,
+            FILT_LEN=hten.numel(), BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
+        )
+        ctx.save_for_backward(idx, hten)
+        ctx.axis, ctx.H, ctx.W, ctx.B, ctx.C = axis, H, W, B, C
+        return y.reshape(B, C, H, W)
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        idx, hten = ctx.saved_tensors
+        axis, H, W, B, C = ctx.axis, ctx.H, ctx.W, ctx.B, ctx.C
+        BC = B * C
+        grad_y = grad_y.contiguous().reshape(BC, H, W)
+        AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
+        stride_bc = H * W
+
+        grad_x = torch.zeros(BC, H, W, dtype=torch.float32, device=grad_y.device)
+        grid = (BC, triton.cdiv(AXIS_LEN, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
+        sep_conv1d_bwd_kernel[grid](
+            grad_y, grad_x, idx, hten,
+            AXIS_LEN, FREE_LEN,
+            stride_bc, stride_ax, stride_free,
+            stride_bc, stride_ax, stride_free,
+            FILT_LEN=hten.numel(), BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
+        )
+        grad_x = grad_x.reshape(B, C, H, W).to(torch.float16)
+        return grad_x, None, None, None, None, None
+
+
+class _DecimFilterFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, idx0, idx1, f0, f1, axis, H, W):
+        B, C, _, _ = x.shape
+        BC = B * C
+        xr = x.reshape(BC, H, W)
+        AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
+        AXIS_LEN_OUT = AXIS_LEN // 2
+        stride_bc = H * W
+
+        if axis == 2:
+            y = torch.empty(BC, AXIS_LEN_OUT, W, dtype=torch.float16, device=x.device)
+            stride_bc_y, stride_ax_y, stride_free_y = AXIS_LEN_OUT * W, W, 1
+            out_shape = (B, C, AXIS_LEN_OUT, W)
+        else:
+            y = torch.empty(BC, H, AXIS_LEN_OUT, dtype=torch.float16, device=x.device)
+            stride_bc_y, stride_ax_y, stride_free_y = H * AXIS_LEN_OUT, 1, AXIS_LEN_OUT
+            out_shape = (B, C, H, AXIS_LEN_OUT)
+
+        grid = (BC, triton.cdiv(AXIS_LEN_OUT, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
+        decim_conv1d_kernel[grid](
+            xr, y, idx0, idx1, f0, f1,
+            AXIS_LEN_OUT, FREE_LEN,
+            stride_bc, stride_ax, stride_free,
+            stride_bc_y, stride_ax_y, stride_free_y,
+            FILT_LEN=f0.numel(), BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
+        )
+        ctx.save_for_backward(idx0, idx1, f0, f1)
+        ctx.axis, ctx.H, ctx.W, ctx.B, ctx.C = axis, H, W, B, C
+        return y.reshape(out_shape)
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        idx0, idx1, f0, f1 = ctx.saved_tensors
+        axis, H, W, B, C = ctx.axis, ctx.H, ctx.W, ctx.B, ctx.C
+        BC = B * C
+        AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
+        AXIS_LEN_OUT = AXIS_LEN // 2
+        stride_bc = H * W
+
+        if axis == 2:
+            grad_y = grad_y.contiguous().reshape(BC, AXIS_LEN_OUT, W)
+            stride_bc_gy, stride_ax_gy, stride_free_gy = AXIS_LEN_OUT * W, W, 1
+        else:
+            grad_y = grad_y.contiguous().reshape(BC, H, AXIS_LEN_OUT)
+            stride_bc_gy, stride_ax_gy, stride_free_gy = H * AXIS_LEN_OUT, 1, AXIS_LEN_OUT
+
+        grad_x = torch.zeros(BC, H, W, dtype=torch.float32, device=grad_y.device)
+        grid = (BC, triton.cdiv(AXIS_LEN_OUT, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
+        decim_conv1d_bwd_kernel[grid](
+            grad_y, grad_x, idx0, idx1, f0, f1,
+            AXIS_LEN_OUT, FREE_LEN,
+            stride_bc_gy, stride_ax_gy, stride_free_gy,
+            stride_bc, stride_ax, stride_free,
+            FILT_LEN=f0.numel(), BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
+        )
+        grad_x = grad_x.reshape(B, C, H, W).to(torch.float16)
+        return grad_x, None, None, None, None, None, None, None
+
+
+class _InterpFilterFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, sel0, sel1, sel2, sel3, f0, f1, f2, f3, axis, H, W):
+        B, C, _, _ = x.shape
+        BC = B * C
+        xr = x.reshape(BC, H, W)
+        AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
+        AXIS_LEN_OUT = AXIS_LEN * 2
+        stride_bc = H * W
+
+        if axis == 2:
+            y = torch.empty(BC, AXIS_LEN_OUT, W, dtype=torch.float16, device=x.device)
+            stride_bc_y, stride_ax_y, stride_free_y = AXIS_LEN_OUT * W, W, 1
+            out_shape = (B, C, AXIS_LEN_OUT, W)
+        else:
+            y = torch.empty(BC, H, AXIS_LEN_OUT, dtype=torch.float16, device=x.device)
+            stride_bc_y, stride_ax_y, stride_free_y = H * AXIS_LEN_OUT, 1, AXIS_LEN_OUT
+            out_shape = (B, C, H, AXIS_LEN_OUT)
+
+        m2 = f0.numel()
+        grid = (BC, triton.cdiv(AXIS_LEN_OUT, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
+        interp_conv1d_kernel[grid](
+            xr, y, sel0, sel1, sel2, sel3, f0, f1, f2, f3,
+            AXIS_LEN_OUT, FREE_LEN,
+            stride_bc, stride_ax, stride_free,
+            stride_bc_y, stride_ax_y, stride_free_y,
+            FILT_LEN=m2, BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
+        )
+        ctx.save_for_backward(sel0, sel1, sel2, sel3, f0, f1, f2, f3)
+        ctx.axis, ctx.H, ctx.W, ctx.B, ctx.C = axis, H, W, B, C
+        return y.reshape(out_shape)
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        sel0, sel1, sel2, sel3, f0, f1, f2, f3 = ctx.saved_tensors
+        axis, H, W, B, C = ctx.axis, ctx.H, ctx.W, ctx.B, ctx.C
+        BC = B * C
+        AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
+        AXIS_LEN_OUT = AXIS_LEN * 2
+        stride_bc = H * W
+
+        if axis == 2:
+            grad_y = grad_y.contiguous().reshape(BC, AXIS_LEN_OUT, W)
+            stride_bc_gy, stride_ax_gy, stride_free_gy = AXIS_LEN_OUT * W, W, 1
+        else:
+            grad_y = grad_y.contiguous().reshape(BC, H, AXIS_LEN_OUT)
+            stride_bc_gy, stride_ax_gy, stride_free_gy = H * AXIS_LEN_OUT, 1, AXIS_LEN_OUT
+
+        grad_x = torch.zeros(BC, H, W, dtype=torch.float32, device=grad_y.device)
+        m2 = f0.numel()
+        grid = (BC, triton.cdiv(AXIS_LEN_OUT, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
+        interp_conv1d_bwd_kernel[grid](
+            grad_y, grad_x, sel0, sel1, sel2, sel3, f0, f1, f2, f3,
+            AXIS_LEN_OUT, FREE_LEN,
+            stride_bc_gy, stride_ax_gy, stride_free_gy,
+            stride_bc, stride_ax, stride_free,
+            FILT_LEN=m2, BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
+        )
+        grad_x = grad_x.reshape(B, C, H, W).to(torch.float16)
+        return grad_x, None, None, None, None, None, None, None, None, None, None, None
+
+
 def sep_filter(x, h_np, axis, cache):
-    """colfilter (axis=2) / rowfilter (axis=3). x: (B,C,H,W) fp16."""
+    """colfilter (axis=2) / rowfilter (axis=3). x: (B,C,H,W) fp16.
+    Differentiable w.r.t. x via _SepFilterFn (gradients w.r.t. the fixed
+    filter taps are not computed -- they are constants)."""
     # IMPORTANT: force contiguity before reshaping. torch.reshape() is only
     # guaranteed to preserve *values*, not the standard row-major strides --
     # e.g. squeezing a trivial size-1 batch*channel dim off a tensor that was
@@ -249,10 +556,7 @@ def sep_filter(x, h_np, axis, cache):
     # this, the kernel silently gathers from the wrong memory offsets.
     x = x.contiguous()
     B, C, H, W = x.shape
-    BC = B * C
-    xr = x.reshape(BC, H, W)
-    AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
-    stride_bc = H * W
+    AXIS_LEN, _, _, _ = _axis_strides(H, W, axis)
 
     key = ("sep", axis, AXIS_LEN, len(h_np), h_np.tobytes())
     if key not in cache:
@@ -261,27 +565,14 @@ def sep_filter(x, h_np, axis, cache):
         cache[key] = (idx, hten)
     idx, hten = cache[key]
 
-    y = torch.empty(BC, H, W, dtype=torch.float16, device=x.device)
-    grid = (BC, triton.cdiv(AXIS_LEN, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
-    sep_conv1d_kernel[grid](
-        xr, y, idx, hten,
-        AXIS_LEN, FREE_LEN,
-        stride_bc, stride_ax, stride_free,
-        stride_bc, stride_ax, stride_free,
-        FILT_LEN=len(h_np), BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
-    )
-    return y.reshape(B, C, H, W)
+    return _SepFilterFn.apply(x, idx, hten, axis, H, W)
 
 
 def decim_filter(x, ha_np, hb_np, axis, highpass, cache):
     """coldfilt (axis=2) / rowdfilt (axis=3). Halves the given axis."""
     x = x.contiguous()  # see comment in sep_filter
     B, C, H, W = x.shape
-    BC = B * C
-    xr = x.reshape(BC, H, W)
-    AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
-    AXIS_LEN_OUT = AXIS_LEN // 2
-    stride_bc = H * W
+    AXIS_LEN, _, _, _ = _axis_strides(H, W, axis)
 
     key = ("decim", axis, AXIS_LEN, highpass, ha_np.tobytes(), hb_np.tobytes())
     if key not in cache:
@@ -289,35 +580,14 @@ def decim_filter(x, ha_np, hb_np, axis, highpass, cache):
         cache[key] = tuple(torch.from_numpy(a).to(x.device) for a in (idx0, idx1, f0, f1))
     idx0, idx1, f0, f1 = cache[key]
 
-    if axis == 2:
-        y = torch.empty(BC, AXIS_LEN_OUT, W, dtype=torch.float16, device=x.device)
-        stride_bc_y, stride_ax_y, stride_free_y = AXIS_LEN_OUT * W, W, 1
-        out_shape = (B, C, AXIS_LEN_OUT, W)
-    else:
-        y = torch.empty(BC, H, AXIS_LEN_OUT, dtype=torch.float16, device=x.device)
-        stride_bc_y, stride_ax_y, stride_free_y = H * AXIS_LEN_OUT, 1, AXIS_LEN_OUT
-        out_shape = (B, C, H, AXIS_LEN_OUT)
-
-    grid = (BC, triton.cdiv(AXIS_LEN_OUT, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
-    decim_conv1d_kernel[grid](
-        xr, y, idx0, idx1, f0, f1,
-        AXIS_LEN_OUT, FREE_LEN,
-        stride_bc, stride_ax, stride_free,
-        stride_bc_y, stride_ax_y, stride_free_y,
-        FILT_LEN=len(ha_np), BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
-    )
-    return y.reshape(out_shape)
+    return _DecimFilterFn.apply(x, idx0, idx1, f0, f1, axis, H, W)
 
 
 def interp_filter(x, ha_np, hb_np, axis, highpass, cache):
     """colifilt (axis=2) / rowifilt (axis=3). Doubles the given axis."""
     x = x.contiguous()  # see comment in sep_filter
     B, C, H, W = x.shape
-    BC = B * C
-    xr = x.reshape(BC, H, W)
-    AXIS_LEN, FREE_LEN, stride_ax, stride_free = _axis_strides(H, W, axis)
-    AXIS_LEN_OUT = AXIS_LEN * 2
-    stride_bc = H * W
+    AXIS_LEN, _, _, _ = _axis_strides(H, W, axis)
 
     key = ("interp", axis, AXIS_LEN, highpass, ha_np.tobytes(), hb_np.tobytes())
     if key not in cache:
@@ -325,33 +595,16 @@ def interp_filter(x, ha_np, hb_np, axis, highpass, cache):
         cache[key] = tuple(torch.from_numpy(a).to(x.device) for a in tabs)
     sel0, sel1, sel2, sel3, f0, f1, f2, f3 = cache[key]
 
-    if axis == 2:
-        y = torch.empty(BC, AXIS_LEN_OUT, W, dtype=torch.float16, device=x.device)
-        stride_bc_y, stride_ax_y, stride_free_y = AXIS_LEN_OUT * W, W, 1
-        out_shape = (B, C, AXIS_LEN_OUT, W)
-    else:
-        y = torch.empty(BC, H, AXIS_LEN_OUT, dtype=torch.float16, device=x.device)
-        stride_bc_y, stride_ax_y, stride_free_y = H * AXIS_LEN_OUT, 1, AXIS_LEN_OUT
-        out_shape = (B, C, H, AXIS_LEN_OUT)
+    return _InterpFilterFn.apply(x, sel0, sel1, sel2, sel3, f0, f1, f2, f3, axis, H, W)
 
-    m2 = len(ha_np) // 2
-    grid = (BC, triton.cdiv(AXIS_LEN_OUT, _BLOCK_AX), triton.cdiv(FREE_LEN, _BLOCK_FREE))
-    interp_conv1d_kernel[grid](
-        xr, y, sel0, sel1, sel2, sel3, f0, f1, f2, f3,
-        AXIS_LEN_OUT, FREE_LEN,
-        stride_bc, stride_ax, stride_free,
-        stride_bc_y, stride_ax_y, stride_free_y,
-        FILT_LEN=m2, BLOCK_AX=_BLOCK_AX, BLOCK_FREE=_BLOCK_FREE,
-    )
-    return y.reshape(out_shape)
 
 _SQRT2 = 2 ** 0.5
- 
- 
+
+
 def _to_np(buf):
     return buf.detach().cpu().numpy().ravel().astype(np.float32)
- 
- 
+
+
 # --------------------------------------------------------------------------
 # q2c / c2q  (quad-sample <-> complex-pair repacking, o_dim=2, ri_dim=-1)
 # --------------------------------------------------------------------------
@@ -362,8 +615,8 @@ def _q2c(y):
     c = y[:, :, 1::2, 0::2]
     d = y[:, :, 1::2, 1::2]
     return (a - d, b + c), (a + d, b - c)
- 
- 
+
+
 def _c2q(w1, w2):
     w1r, w1i = w1
     w2r, w2i = w2
@@ -379,8 +632,8 @@ def _c2q(w1, w2):
     y[:, :, 1::2, 1::2] = x4
     y = y * (1.0 / _SQRT2)
     return y
- 
- 
+
+
 def _highs_to_orientations(lh, hl, hh):
     (d15r, d15i), (d165r, d165i) = _q2c(lh)
     (d45r, d45i), (d135r, d135i) = _q2c(hh)
@@ -388,8 +641,8 @@ def _highs_to_orientations(lh, hl, hh):
     reals = torch.stack([d15r, d45r, d75r, d105r, d135r, d165r], dim=2)
     imags = torch.stack([d15i, d45i, d75i, d105i, d135i, d165i], dim=2)
     return reals, imags
- 
- 
+
+
 def _orientations_to_highs(reals, imags):
     dev = reals.device
     horiz = torch.index_select(reals, 2, torch.tensor([0, 5], device=dev))
@@ -398,25 +651,25 @@ def _orientations_to_highs(reals, imags):
     deg15r, deg165r = torch.unbind(horiz, dim=2)
     deg45r, deg135r = torch.unbind(diag, dim=2)
     deg75r, deg105r = torch.unbind(vertic, dim=2)
- 
+
     horiz = torch.index_select(imags, 2, torch.tensor([0, 5], device=dev))
     diag = torch.index_select(imags, 2, torch.tensor([1, 4], device=dev))
     vertic = torch.index_select(imags, 2, torch.tensor([2, 3], device=dev))
     deg15i, deg165i = torch.unbind(horiz, dim=2)
     deg45i, deg135i = torch.unbind(diag, dim=2)
     deg75i, deg105i = torch.unbind(vertic, dim=2)
- 
+
     lh = _c2q((deg15r, deg15i), (deg165r, deg165i))
     hl = _c2q((deg75r, deg75i), (deg105r, deg105i))
     hh = _c2q((deg45r, deg45i), (deg135r, deg135i))
     return lh, hl, hh
- 
- 
+
+
 def _combine_orientations(lh, hl, hh):
     highr, highi = _highs_to_orientations(lh, hl, hh)
     return torch.stack((highr, highi), dim=-1)  # (B,C,6,H,W,2)
- 
- 
+
+
 # --------------------------------------------------------------------------
 # Forward
 # --------------------------------------------------------------------------
@@ -432,20 +685,20 @@ def dtcwt_forward_kernel(x, dwt, J=None):
     assert x.dtype == torch.float16, "dtcwt_forward_kernel expects fp16 input"
     if J is None:
         J = dwt.J
- 
+
     h0o = _to_np(dwt.h0o); h1o = _to_np(dwt.h1o)
     h0a = _to_np(dwt.h0a); h0b = _to_np(dwt.h0b)
     h1a = _to_np(dwt.h1a); h1b = _to_np(dwt.h1b)
- 
+
     cache = {}
     B, C, H, W = x.shape
     if H % 2 != 0:
         x = torch.cat((x, x[:, :, -1:]), dim=2)
     if W % 2 != 0:
         x = torch.cat((x, x[:, :, :, -1:]), dim=3)
- 
+
     highs = [None] * J
- 
+
     # ---- level 1 (biorthogonal near_sym_a) ----
     lo = sep_filter(x, h0o, axis=3, cache=cache)
     hi = sep_filter(x, h1o, axis=3, cache=cache)
@@ -455,7 +708,7 @@ def dtcwt_forward_kernel(x, dwt, J=None):
     hh = sep_filter(hi, h1o, axis=2, cache=cache)
     highs[0] = _combine_orientations(lh, hl, hh)
     low = ll
- 
+
     # ---- levels 2..J (q-shift, dual tree) ----
     for j in range(1, J):
         r, c = low.shape[2:]
@@ -463,21 +716,21 @@ def dtcwt_forward_kernel(x, dwt, J=None):
             low = torch.cat((low[:, :, 0:1], low, low[:, :, -1:]), dim=2)
         if c % 4 != 0:
             low = torch.cat((low[:, :, :, 0:1], low, low[:, :, :, -1:]), dim=3)
- 
+
         lo = decim_filter(low, h0b, h0a, axis=3, highpass=False, cache=cache)
         hi = decim_filter(low, h1b, h1a, axis=3, highpass=True, cache=cache)
- 
+
         ll = decim_filter(lo, h0b, h0a, axis=2, highpass=False, cache=cache)
         lh = decim_filter(lo, h1b, h1a, axis=2, highpass=True, cache=cache)
         hl = decim_filter(hi, h0b, h0a, axis=2, highpass=False, cache=cache)
         hh = decim_filter(hi, h1b, h1a, axis=2, highpass=True, cache=cache)
- 
+
         highs[j] = _combine_orientations(lh, hl, hh)
         low = ll
- 
+
     return low, highs
- 
- 
+
+
 # --------------------------------------------------------------------------
 # Inverse
 # --------------------------------------------------------------------------
@@ -491,8 +744,8 @@ def _inv_j1(ll, s, g0, g1):
     lo = sep_filter(lh, g1, axis=2, cache=cache) + sep_filter(ll, g0, axis=2, cache=cache)
     y = sep_filter(hi, g1, axis=3, cache=cache) + sep_filter(lo, g0, axis=3, cache=cache)
     return y
- 
- 
+
+
 def _inv_j2plus(ll, s, g0a, g1a, g0b, g1b):
     cache = _inv_j2plus.cache
     if s is None:
@@ -507,8 +760,8 @@ def _inv_j2plus(ll, s, g0a, g1a, g0b, g1b):
     y = (interp_filter(hi, g1b, g1a, axis=3, highpass=True, cache=cache)
          + interp_filter(lo, g0b, g0a, axis=3, highpass=False, cache=cache))
     return y
- 
- 
+
+
 def dtcwt_inverse_kernel(low, highs, iwt):
     """
     low: (B, C, H', W') fp16 final lowpass
@@ -521,10 +774,10 @@ def dtcwt_inverse_kernel(low, highs, iwt):
     g0o = _to_np(iwt.g0o); g1o = _to_np(iwt.g1o)
     g0a = _to_np(iwt.g0a); g0b = _to_np(iwt.g0b)
     g1a = _to_np(iwt.g1a); g1b = _to_np(iwt.g1b)
- 
+
     _inv_j1.cache = {}
     _inv_j2plus.cache = {}
- 
+
     J = len(highs)
     for j in range(J - 1, 0, -1):
         s = highs[j]
@@ -536,7 +789,7 @@ def dtcwt_inverse_kernel(low, highs, iwt):
             if c != c1 * 2:
                 low = low[:, :, :, 1:-1]
         low = _inv_j2plus(low, s, g0a, g1a, g0b, g1b)
- 
+
     if highs[0] is not None:
         r, c = low.shape[2:]
         r1, c1 = highs[0].shape[3], highs[0].shape[4]
@@ -544,10 +797,10 @@ def dtcwt_inverse_kernel(low, highs, iwt):
             low = low[:, :, 1:-1]
         if c != c1 * 2:
             low = low[:, :, :, 1:-1]
- 
+
     low = _inv_j1(low, highs[0], g0o, g1o)
     return low
- 
+
 
 class DTCWTForward(nn.Module):
     """FP16 Triton-accelerated DTCWT forward. Drop-in for pytorch_wavelets."""
@@ -572,7 +825,7 @@ class DTCWTForward(nn.Module):
     def forward(self, x):
         """
         x: (B, C, H, W) fp32 tensor
-        Returns: (low, highs) in fp32
+        Returns: (low, highs) in fp32, differentiable w.r.t. x
         """
         # Convert to fp16 for Triton kernels
         x_fp16 = x.half()
@@ -610,7 +863,8 @@ class DTCWTInverse(nn.Module):
     def forward(self, coeffs):
         """
         coeffs: (low, highs) in fp32
-        Returns: (B, C, H, W) fp32 reconstructed tensor
+        Returns: (B, C, H, W) fp32 reconstructed tensor, differentiable
+        w.r.t. low and every tensor in highs.
         """
         low, highs = coeffs
 

@@ -253,8 +253,12 @@ class DeltaUpdater(nn.Module):
             nn.Conv2d(base, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
             nn.Conv2d(base, in_ch + 1, 1),
         )
+        # delta already zero-init in your code; keep that.
+        # Also push M to ~0 so even if r<1, g_upd = g_prev_choice exactly.
         nn.init.zeros_(self.net[-1].weight[:in_ch])
         nn.init.zeros_(self.net[-1].bias[:in_ch])
+        nn.init.zeros_(self.net[-1].weight[in_ch:])     # the M row
+        nn.init.constant_(self.net[-1].bias[in_ch:], -5.0)  # sigmoid(-5) ≈ 0.007
 
     def forward(self, z, g_prev):
         out = self.net(torch.cat([z, g_prev], 1))
@@ -269,7 +273,11 @@ class RefreshGate(nn.Module):
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, hid, 3, 2, 1), nn.GELU(),
             nn.Conv2d(hid, hid, 3, 2, 1), nn.GELU(),
-            nn.AdaptiveAvgPool2d(4), nn.Flatten(), nn.Linear(hid * 16, 1))
+            nn.AdaptiveAvgPool2d(4), nn.Flatten(),
+            nn.Linear(hid * 16, 1))
+        # Start at r ≈ 1: always refresh, never use P-frame.
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.constant_(self.net[-1].bias, 2.0)
 
     def forward(self, z):
         return torch.sigmoid(self.net(z)).view(-1, 1, 1, 1)
@@ -277,7 +285,7 @@ class RefreshGate(nn.Module):
 
 class StreamingMirageNet(nn.Module):
     def __init__(self, tau=0.5, base=32, blocks=4, levels=3, 
-                 use_checkpoint=True, tile_size=64, active_ratio=0.25):
+                 use_checkpoint=True, tile_size=64, active_ratio=0.25, alpha=0.5):
         super().__init__()
         self.core = MirageNet(
             base=base, 
@@ -285,7 +293,8 @@ class StreamingMirageNet(nn.Module):
             levels=levels, 
             use_checkpoint=use_checkpoint,
             tile_size=tile_size,
-            active_ratio=active_ratio
+            active_ratio=active_ratio,
+            alpha=alpha
         )
         self.gate = RefreshGate(in_ch=3)
         self.updater = DeltaUpdater(in_ch=3)
