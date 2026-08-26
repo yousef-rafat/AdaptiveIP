@@ -29,7 +29,6 @@ def decanon_y(y, tag):
 
 # ============================================================
 # RATIO LAYERS
-# ============================================================
 class ComplexInteractionLayer(nn.Module):
     """Memory-efficient: split 6-way cat into 3 groups of 2."""
     def __init__(self, hid_c):
@@ -79,15 +78,13 @@ class ComplexRatioBlock(nn.Module):
 
 # ============================================================
 # DYNAMIC SUBBAND NET (Hard Routing + Soft Mask)
-# ============================================================
 class DynamicSubbandNet(nn.Module):
     """
     RGB-specific complex gain with Dynamic Tile Routing + Soft Mask.
     
-    Combines the best of both worlds:
-    - Hard routing: Skips 75% of tiles for 3.7x faster training
-    - Soft mask: Ensures smooth blending inside active tiles (no blocky artifacts)
-    - Perfect safety: Flat areas output exact identity (1.0 + 0j)
+    - Hard routing: Skips 75% of tiles
+    - Soft mask: smooth blending inside tiles (no blocky artifacts)
+    - Safety: Flat areas output identity (1.0 + 0j)
     """
     def __init__(self, in_ch=3, base=32, num_blocks=4, alpha=4.0, 
                  use_checkpoint=True, tile_size=64, active_ratio=0.25):
@@ -241,10 +238,6 @@ class MirageNet(nn.Module):
             
         return cleaned.clamp(0.0, 1.0), Gs, Cn
 
-
-# ============================================================
-# STREAMING WRAPPER
-# ============================================================
 class DeltaUpdater(nn.Module):
     def __init__(self, in_ch=3, base=16):
         super().__init__()

@@ -25,15 +25,6 @@ class MirageReturn:
     stats: dict = None
     state: dict = None
 
-def wiener_teacher_loss_dtcwt(Gs_pred, Cn, Cc, eps_lambda=0.05):
-    G_pred = Gs_pred[0]; n = Cn[0]; c = Cc[0]
-    n_abs2 = n.abs().pow(2)
-    eps = (eps_lambda * n_abs2.median()).clamp_min(1e-12)
-    valid = (n_abs2 >= eps).float()
-    denom = valid.sum().clamp_min(1e-12)
-    err = (n * G_pred - c).abs().pow(2)
-    return (err * valid).sum() / denom
-
 def forward_pass_core(noisy_batch, clean_batch, model, device, state=None, call_loss=True,
                        teacher_prob=0.0, lambda_budget=0.0, target_r=0.35, **kw):
     if noisy_batch.dim() == 4:
@@ -71,11 +62,7 @@ def forward_pass_core(noisy_batch, clean_batch, model, device, state=None, call_
             yc_c, _ = canon_y(y_c)
             Cc_all.append(y2c(yc_c))
 
-    # batched Wiener gain loss over all B*T frames at once
-    teacher_gain_mean = wiener_teacher_loss_dtcwt(
-        Gs_pred=all_Gs, Cn=all_Cn, Cc=Cc_all, eps_lambda=0.05)
-
-    loss = recon_hat_mean + 20.0 * teacher_gain_mean
+    loss = recon_hat_mean
 
     with torch.no_grad():
         clean_for_psnr = clean_batch.to(device).float()
@@ -87,7 +74,6 @@ def forward_pass_core(noisy_batch, clean_batch, model, device, state=None, call_
     stats = {
         'recon': recon_hat_mean.item(),
         'recon_hat': recon_hat_mean.item(),
-        'teacher_gain': teacher_gain_mean.item(),
         'psnr': psnr,
     }
     return MirageReturn(clean_img=all_cleaned_hat, loss=loss, stats=stats)
@@ -286,10 +272,10 @@ def train():
     dataset = torch.utils.data.DataLoader(dataset, **dataset_args, batch_size=1, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **dataset_args, batch_size=1, sampler=val_sampler, generator=generator)
 
+    num_epochs = 5
     if not TRAIN_STREAMING:
         forward_fn = forward_pass_core
         optimizer = SOAP(split_decay(model.module.core, weight_decay=1e-3, lr=1e-3))
-        num_epochs = 5
         save_name = "model_stage1.safetensors"
     else:
         forward_fn = forward_pass_streaming
@@ -305,7 +291,6 @@ def train():
             {"params": s_decay, "weight_decay": 1e-3, "lr": 1e-3},
             {"params": s_no_decay, "weight_decay": 0.0, "lr": 1e-3},
         ])
-        num_epochs = 5
         save_name = "model.safetensors"
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs + 2)
@@ -398,7 +383,6 @@ def train():
                 f"Epoch {epoch} | Loss: {smoothed_loss:.5f} | "
                 f"recon: {s.get('recon', 0):.6f} | "
                 f"recon_hat: {s.get('recon_hat', 0):.6f} | "
-                f"t_gain: {s.get('teacher_gain', 0):.4f} | "
                 f"avg_r: {s.get('avg_r', 0):.3f} | "
                 f"PSNR: {s.get('psnr', 0):.2f} dB | "
                 f"tp: {s.get('teacher_prob', 0):.2f}",
