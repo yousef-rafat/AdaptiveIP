@@ -275,7 +275,7 @@ def train():
     num_epochs = 5
     if not TRAIN_STREAMING:
         forward_fn = forward_pass_core
-        optimizer = SOAP(split_decay(model.module.core, weight_decay=1e-3, lr=1e-3))
+        optimizer = SOAP(split_decay(model.module.core, weight_decay=1e-3, lr=3e-4))
         save_name = "model_stage1.safetensors"
     else:
         forward_fn = forward_pass_streaming
@@ -293,7 +293,7 @@ def train():
         ])
         save_name = "model.safetensors"
 
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs + 2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs + 5)
     optimizer.state.clear()
 
     num_of_vals = 50
@@ -404,6 +404,8 @@ def train():
                     noop_val_loss += F.mse_loss(noisy_img, clean_img).item()
 
                 state = None
+                video_loss = 0.0
+                video_chunks = 0
                 for t0 in range(0, T, CHUNK):
                     seg_n = noisy_img[:, t0:t0 + CHUNK]
 
@@ -413,10 +415,14 @@ def train():
                                         lambda_budget=lambda_budget,
                                         target_r=target_r)
                     state = output.state
-                    val_loss += F.mse_loss(
+                    video_loss += F.mse_loss(
                         output.clean_img,
                         clean_img[:, t0:t0 + CHUNK],
                     ).item()
+                    video_chunks += 1
+
+                # per-video average so we don't get inflated prints 
+                val_loss += video_loss / video_chunks
 
                 if i == num_of_vals - 1:
                     break
