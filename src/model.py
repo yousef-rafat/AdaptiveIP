@@ -180,6 +180,30 @@ class DynamicSubbandNet(nn.Module):
             
         return torch.complex(G_real, G_imag)
 
+class LowpassNet(nn.Module):
+    """Residual CNN on the DTCWT lowpass band (real values, small spatial size)."""
+    def __init__(self, in_ch=3, base=32, num_blocks=3):
+        super().__init__()
+        self.embed = nn.Conv2d(in_ch, base, 3, padding=1)
+        self.norm = nn.GroupNorm(8, base)
+        self.blocks = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv2d(base, base, 3, padding=1),
+                nn.GroupNorm(8, base), nn.GELU(),
+                nn.Conv2d(base, base, 3, padding=1),
+                nn.GroupNorm(8, base),
+            ) for _ in range(num_blocks)
+        ])
+        self.head = nn.Conv2d(base, in_ch, 1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, yl):
+        h = F.gelu(self.norm(self.embed(yl)))
+        for blk in self.blocks:
+            h = h + F.gelu(blk(h))
+        return yl + self.head(h)
+
 class MirageNet(nn.Module):
     def __init__(self, in_ch=3, base=32, num_blocks=4, alpha=4.0, levels=3, 
                  use_checkpoint=True, tile_size=64, active_ratio=0.25):
@@ -188,6 +212,7 @@ class MirageNet(nn.Module):
         self.levels = levels
         self.dwt = DTCWTForward(J=levels)
         self.iwt = DTCWTInverse()
+        self.lowpass_net = LowpassNet(in_ch=in_ch, base=base, num_blocks=3)
         
         # Use DynamicSubbandNet instead of old SubbandNet
         self.subnet = DynamicSubbandNet(
@@ -197,7 +222,6 @@ class MirageNet(nn.Module):
             active_ratio=active_ratio
         )
         
-        self.low_gain = nn.Parameter(torch.zeros(1, in_ch, 1, 1))
         self.coarse_gains = nn.ParameterList([
             nn.Parameter(torch.zeros(1, in_ch, 1, 1, 1)) for _ in range(levels - 2)
         ])
@@ -213,25 +237,23 @@ class MirageNet(nn.Module):
                 self._layout_printed = True
 
             c = y2c(yc)
-            
-            if level_idx < 1:
+
+            if level_idx < 2:
                 # HEAVY PROCESSING: Finest two levels with Dynamic Routing
-                G_list = []
-                for o in range(6):
-                    co = c[..., o]
-                    G_o = self.subnet(co.real, co.imag)
-                    G_list.append(G_o)
-                G = torch.stack(G_list, dim=-1)
+                B_, C_, H_, W_ = c.shape
+                c6 = c.permute(0, 4, 1, 2, 3).reshape(B_ * 6, C_, H_, W_)
+                G6 = self.subnet(c6.real, c6.imag)
+                G = G6.view(B_, 6, C_, H_, W_).permute(0, 2, 3, 4, 1)
             else:
                 # FAST BYPASS: Coarsest levels (Level 2+)
                 gain_val = 1.0 + self.alpha * torch.tanh(self.coarse_gains[level_idx - 2])
                 G = torch.ones_like(c) * gain_val
                 
             yh_out.append(decanon_y(c2y(c * G), tag))
-            Gs.append(G)
-            Cn.append(c)
+            Gs.append(G.detach())
+            Cn.append(c.detach())
 
-        yl_out = yl * (1.0 + self.alpha * torch.tanh(self.low_gain))
+        yl_out = self.lowpass_net(yl)
         cleaned = self.iwt((yl_out, yh_out))
         if torch.is_complex(cleaned):
             cleaned = cleaned.real

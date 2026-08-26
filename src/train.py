@@ -14,9 +14,30 @@ from contextlib import nullcontext
 from dataset_synth import MirageDataset
 from safetensors.torch import save_file, load_file
 from model import StreamingMirageNet, canon_y, y2c
+from huggingface_hub import HfApi, create_repo, hf_hub_download
+
+if "HF_TOKEN" not in globals():
+    HF_TOKEN = os.environ.get("HF_TOKEN", "")
+
+HF_REPO_ID = "yousefg/mirage"
 
 TRAIN_STREAMING = False
 LOSS_SCALE = 2 ** 20
+
+def upload_to_hub(local_path, repo_id=HF_REPO_ID, token=HF_TOKEN):
+    api = HfApi(token=token)
+    create_repo(repo_id, token=token, exist_ok=True, repo_type="model")
+    api.upload_file(
+        path_or_fileobj=local_path,
+        path_in_repo=os.path.basename(local_path),
+        repo_id=repo_id,
+        token=token,
+    )
+    if local_rank == 0:
+        print(f"uploaded {local_path} to {repo_id}")
+
+def load_from_hub(filename, repo_id=HF_REPO_ID, token=HF_TOKEN):
+    return hf_hub_download(repo_id=repo_id, filename=filename, token=token)
 
 @dataclass
 class MirageReturn:
@@ -233,7 +254,7 @@ def train():
         "/kaggle/input/datasets/yousefr/vid-moire-iphone/test/target", "/kaggle/input/datasets/yousefr/vid-moire-iphone/test/source"
     )
 
-    model = StreamingMirageNet()
+    model = StreamingMirageNet(use_checkpoint=False)
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
     model.to(device).to(torch.float32)
@@ -244,7 +265,7 @@ def train():
         print(f"ckpt loaded: {ckpt_path}")
 
     # compile
-    model = torch.compile(model, dynamic=True)
+    model = torch.compile(model.core, dynamic=True) 
 
     def return_ddp_model(model):
         return torch.nn.parallel.DistributedDataParallel(
@@ -441,6 +462,7 @@ def train():
 
     if local_rank == 0:
         save_file(model.module.state_dict(), save_name)
+        upload_to_hub(os.path.abspath(save_name))
         torch.save({'epoch': epoch, 'optimizer_state': optimizer.state_dict(),}, "optimizer_checkpoint.pt")
         plot_final_results(output.clean_img, clean_img, noisy_img)
 
