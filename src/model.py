@@ -240,7 +240,7 @@ class MirageNet(nn.Module):
 
             if level_idx < 2:
                 # HEAVY PROCESSING: Finest two levels with Dynamic Routing
-                B_, C_, H_, W_ = c.shape
+                B_, C_, H_, W_, _ = c.shape
                 c6 = c.permute(0, 4, 1, 2, 3).reshape(B_ * 6, C_, H_, W_)
                 G6 = self.subnet(c6.real, c6.imag)
                 G = G6.view(B_, 6, C_, H_, W_).permute(0, 2, 3, 4, 1)

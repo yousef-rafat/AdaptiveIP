@@ -261,11 +261,13 @@ def train():
 
     ckpt_path = "model_stage1.safetensors" if TRAIN_STREAMING else os.path.join("..", "model", "mirage.safetensors")
     if os.path.exists(ckpt_path):
+        ckpt_path = load_from_hub(ckpt_path)
         model.load_state_dict(load_file(ckpt_path), strict=False)
-        print(f"ckpt loaded: {ckpt_path}")
+        print(f"ckpt loaded")
 
     # compile
-    model = torch.compile(model.core, dynamic=True) 
+    model.core.subnet = torch.compile(model.core.subnet, dynamic=True)
+    model.core.lowpass_net = torch.compile(model.core.lowpass_net, dynamic=True)
 
     def return_ddp_model(model):
         return torch.nn.parallel.DistributedDataParallel(
