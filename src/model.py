@@ -181,19 +181,22 @@ class DynamicSubbandNet(nn.Module):
         return torch.complex(G_real, G_imag)
 
 class LowpassNet(nn.Module):
-    """Residual CNN on the DTCWT lowpass band (real values, small spatial size)."""
-    def __init__(self, in_ch=3, base=32, num_blocks=3):
+    """Residual CNN on the DTCWT lowpass band. ~82% of residual moiré lives
+    here, so this is the main network."""
+    def __init__(self, in_ch=3, base=64, num_blocks=6):
         super().__init__()
         self.embed = nn.Conv2d(in_ch, base, 3, padding=1)
         self.norm = nn.GroupNorm(8, base)
-        self.blocks = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(base, base, 3, padding=1),
+        blocks = []
+        for i in range(num_blocks):
+            dil = 2 if 2 <= i < 4 else 1   # dilated middle: see multiple moiré periods
+            blocks.append(nn.Sequential(
+                nn.Conv2d(base, base, 3, padding=dil, dilation=dil),
                 nn.GroupNorm(8, base), nn.GELU(),
-                nn.Conv2d(base, base, 3, padding=1),
+                nn.Conv2d(base, base, 3, padding=dil, dilation=dil),
                 nn.GroupNorm(8, base),
-            ) for _ in range(num_blocks)
-        ])
+            ))
+        self.blocks = nn.ModuleList(blocks)
         self.head = nn.Conv2d(base, in_ch, 1)
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
@@ -212,7 +215,7 @@ class MirageNet(nn.Module):
         self.levels = levels
         self.dwt = DTCWTForward(J=levels)
         self.iwt = DTCWTInverse()
-        self.lowpass_net = LowpassNet(in_ch=in_ch, base=base, num_blocks=3)
+        self.lowpass_net = LowpassNet(in_ch=in_ch, base=64, num_blocks=6)
         
         # Use DynamicSubbandNet instead of old SubbandNet
         self.subnet = DynamicSubbandNet(

@@ -463,6 +463,7 @@ def train():
                 save_file(model.module.state_dict(), "model_best.safetensors")
 
     if local_rank == 0:
+        model.module.core = model.module.core._orig_mod # from torch.compile
         save_file(model.module.state_dict(), save_name)
         upload_to_hub(os.path.abspath(save_name))
         torch.save({'epoch': epoch, 'optimizer_state': optimizer.state_dict(),}, "optimizer_checkpoint.pt")
