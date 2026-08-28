@@ -33,8 +33,7 @@ def upload_to_hub(local_path, repo_id=HF_REPO_ID, token=HF_TOKEN):
         repo_id=repo_id,
         token=token,
     )
-    if local_rank == 0:
-        print(f"uploaded {local_path} to {repo_id}")
+    print(f"uploaded {local_path} to {repo_id}")
 
 def load_from_hub(filename, repo_id=HF_REPO_ID, token=HF_TOKEN):
     return hf_hub_download(repo_id=repo_id, filename=filename, token=token)
@@ -54,43 +53,32 @@ def forward_pass_core(noisy_batch, clean_batch, model, device, state=None, call_
             clean_batch = clean_batch.unsqueeze(1)
     B, T, C, H, W = noisy_batch.shape
 
-    all_frames = noisy_batch.to(device, non_blocking=True)
-    if all_frames.max() > 1.5:
-        all_frames = all_frames.float() / 255.0
-    all_frames_flat = all_frames.view(B * T, C, H, W)
+    all_clean = clean_batch.to(device, non_blocking=True)
+    if all_clean.max() > 1.5:
+        all_clean = all_clean.float() / 255.0
 
-    # one batched core call replaces T sequential calls
-    all_cleaned_hat, all_Gs, all_Cn = model.core(all_frames_flat)
+    # 10% identity training (clean, clean), 90% (clean, noise)
+    # so the model learns not to corrupt clean images
+    if torch.rand(1).item() < 0.1:
+        all_frames = all_clean.clone()
+    else:
+        all_frames = noisy_batch.to(device, non_blocking=True)
+        if all_frames.max() > 1.5:
+            all_frames = all_frames.float() / 255.0
+
+    all_frames_flat = all_frames.view(B * T, C, H, W)
+    all_cleaned_hat = model.core(all_frames_flat)
     all_cleaned_hat = all_cleaned_hat.view(B, T, C, H, W)
 
     if not call_loss or clean_batch is None:
         return MirageReturn(clean_img=all_cleaned_hat)
 
-    all_clean = clean_batch.to(device, non_blocking=True)
-    if all_clean.max() > 1.5:
-        all_clean = all_clean.float() / 255.0
-
-    # teacher reconstruction quality — batched L1, no loop needed
     recon_hat_mean = F.mse_loss(all_cleaned_hat, all_clean)
-
-    # batched teacher DTCWT on clean frames (one call instead of T)
-    dwt = model.core.dwt
-    all_clean_flat = all_clean.view(B * T, C, H, W)
-    with torch.no_grad():
-        yl_c_all, yh_c_all = dwt(all_clean_flat)
-        Cc_all = []
-        for y_c in yh_c_all:
-            yc_c, _ = canon_y(y_c)
-            Cc_all.append(y2c(yc_c))
-
     loss = recon_hat_mean
 
     with torch.no_grad():
-        clean_for_psnr = clean_batch.to(device).float()
-        if clean_for_psnr.max() > 1.5:
-            clean_for_psnr = clean_for_psnr / 255.0
         psnr = -10 * torch.log10(
-            ((all_cleaned_hat - clean_for_psnr) ** 2).mean().clamp_min(1e-12)).item()
+            ((all_cleaned_hat - all_clean) ** 2).mean().clamp_min(1e-12)).item()
 
     stats = {
         'recon': recon_hat_mean.item(),
@@ -113,7 +101,7 @@ def forward_pass_streaming(noisy_batch, clean_batch, model, device, state=None, 
     all_frames_flat = all_frames.view(B * T, C, H, W)
 
     with torch.no_grad():
-        all_cleaned_hat, _, _ = model.core(all_frames_flat)
+        all_cleaned_hat = model.core(all_frames_flat)
     all_cleaned_hat = all_cleaned_hat.view(B, T, C, H, W)
 
     all_clean = None

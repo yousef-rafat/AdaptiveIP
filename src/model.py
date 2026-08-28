@@ -231,7 +231,7 @@ class MirageNet(nn.Module):
 
     def forward(self, frame):
         yl, yh = self.dwt(frame)
-        yh_out, Gs, Cn = [], [], []
+        yh_out = []
         
         for level_idx, y in enumerate(yh):
             yc, tag = canon_y(y)
@@ -253,15 +253,13 @@ class MirageNet(nn.Module):
                 G = torch.ones_like(c) * gain_val
                 
             yh_out.append(decanon_y(c2y(c * G), tag))
-            Gs.append(G.detach())
-            Cn.append(c.detach())
 
         yl_out = self.lowpass_net(yl)
         cleaned = self.iwt((yl_out, yh_out))
         if torch.is_complex(cleaned):
             cleaned = cleaned.real
             
-        return cleaned.clamp(0.0, 1.0), Gs, Cn
+        return cleaned.clamp(0.0, 1.0)
 
 class DeltaUpdater(nn.Module):
     def __init__(self, in_ch=3, base=16):
@@ -340,7 +338,7 @@ class StreamingMirageNet(nn.Module):
             refresh = bool((r > self.tau).any())
 
         if refresh or first:
-            cleaned_hat, _, _ = self.core(frame)
+            cleaned_hat = self.core(frame)
         else:
             cleaned_hat = None
 
