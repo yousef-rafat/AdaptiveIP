@@ -59,7 +59,7 @@ def forward_pass_core(noisy_batch, clean_batch, model, device, state=None, call_
 
     # 10% identity training (clean, clean), 90% (clean, noise)
     # so the model learns not to corrupt clean images
-    if torch.rand(1).item() < 0.1:
+    if torch.rand(1).item() < 0.05:
         all_frames = all_clean.clone()
     else:
         all_frames = noisy_batch.to(device, non_blocking=True)
@@ -172,11 +172,8 @@ def forward_pass_streaming(noisy_batch, clean_batch, model, device, state=None, 
 
         with torch.no_grad():
             recon_hat = F.mse_loss(all_cleaned_hat, all_clean)
-            clean_for_psnr = clean_batch.to(device).float()
-            if clean_for_psnr.max() > 1.5:
-                clean_for_psnr = clean_for_psnr / 255.0
             psnr = -10 * torch.log10(
-                ((cleaned - clean_for_psnr) ** 2).mean().clamp_min(1e-12)).item()
+                ((cleaned - all_clean) ** 2).mean().clamp_min(1e-12)).item()
 
         stats = {
             'recon': recon_mean.item(),
@@ -419,8 +416,9 @@ def train():
                 video_chunks = 0
                 for t0 in range(0, T, CHUNK):
                     seg_n = noisy_img[:, t0:t0 + CHUNK]
+                    seg_c = clean_img[:, t0:t0 + CHUNK]
 
-                    output = forward_fn(seg_n, None, model.module, device,
+                    output = forward_fn(seg_n, seg_c, model.module, device,
                                         state=state, call_loss=False,
                                         teacher_prob=teacher_prob,
                                         lambda_budget=lambda_budget,
@@ -451,9 +449,10 @@ def train():
                 save_file(model.module.state_dict(), "model_best.safetensors")
 
     if local_rank == 0:
-        model.module.core = model.module.core._orig_mod # from torch.compile
+        model.module.core.subnet = model.module.core.subnet._orig_mod # from torch.compile
+        model.module.core.lowpass_net = model.module.core.lowpass_net._orig_mod
         save_file(model.module.state_dict(), save_name)
-        upload_to_hub(os.path.abspath(save_name))
+        upload_to_hub(os.path.abspath("model_best.safetensors"))
         torch.save({'epoch': epoch, 'optimizer_state': optimizer.state_dict(),}, "optimizer_checkpoint.pt")
         plot_final_results(output.clean_img, clean_img, noisy_img)
 
