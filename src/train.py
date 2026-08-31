@@ -246,8 +246,12 @@ def train():
 
     ckpt_path = "model_stage1.safetensors" if TRAIN_STREAMING else os.path.join("..", "model", "mirage.safetensors")
     if os.path.exists(ckpt_path):
-        ckpt_path = load_from_hub(ckpt_path)
-        model.load_state_dict(load_file(ckpt_path), strict=False)
+        ckpt_path = load_file(load_from_hub(ckpt_path))
+        m, u = model.load_state_dict(ckpt_path, strict=False)
+        if len(m) > 0:
+            print(f"missing: {len(m)}")
+            print(f"unexpected: {len(u)}")
+            print(f"total: {len(ckpt_path)}")
         print(f"ckpt loaded")
 
     # compile

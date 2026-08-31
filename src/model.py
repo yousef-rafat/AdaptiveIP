@@ -275,30 +275,8 @@ class MirageNet(nn.Module):
         cleaned = cleaned + self.refine(cleaned)
         return cleaned.clamp(0.0, 1.0)
 
-def warm_start(model, path):
-    """Copy every old tensor whose name+shape still exists in the new model.
-    New modules (coarse nets, refine head, extra blocks) keep identity init,
-    so the loaded model == old model at step 0 (coarse scalars reset to 1)."""
-    from safetensors.torch import load_file
-    sd = {k.replace("._orig_mod.", "."): v for k, v in load_file(path).items()}
-    msd = model.state_dict()
-    n, skipped = 0, []
-    for k, v in sd.items():
-        if k in msd and tuple(msd[k].shape) == tuple(v.shape):
-            msd[k].copy_(v)
-            n += 1
-        else:
-            skipped.append(k)
-    model.load_state_dict(msd)
-    print(f"[warm_start] copied {n}/{len(sd)} tensors from {path}")
-    if skipped:
-        tops = sorted({s.split('.')[0] for s in skipped})
-        print(f"[warm_start] skipped {len(skipped)} (new/reshaped modules: {tops})")
-    return n
-
 # ============================================================
 # Streaming wrapper
-# ============================================================
 class DeltaUpdater(nn.Module):
     def __init__(self, in_ch=3, base=16):
         super().__init__()
