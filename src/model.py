@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -37,7 +38,7 @@ class ComplexInteractionLayer(nn.Module):
         self.m1 = nn.Conv2d(2 * hid_c, out, 1)  # HF
         self.m2 = nn.Conv2d(2 * hid_c, out, 1)  # HF*
         self.m3 = nn.Conv2d(2 * hid_c, out, 1)  # magnitudes
-        
+
         self.norm = nn.GroupNorm(8, out)
         self.act = nn.GELU()
 
@@ -45,15 +46,15 @@ class ComplexInteractionLayer(nn.Module):
         hf_re = Hr * Fr - Hi * Fi
         hf_im = Hr * Fi + Hi * Fr
         y1 = self.m1(torch.cat([hf_re, hf_im], dim=1))
-        
+
         hf_star_re = Hr * Fr + Hi * Fi
         hf_star_im = Hi * Fr - Hr * Fi
         y2 = self.m2(torch.cat([hf_star_re, hf_star_im], dim=1))
-        
+
         h_mag = torch.sqrt(Hr * Hr + Hi * Hi + 1e-8)
         f_mag = torch.sqrt(Fr * Fr + Fi * Fi + 1e-8)
         y3 = self.m3(torch.cat([h_mag, f_mag], dim=1))
-        
+
         y = y1 + y2 + y3
         return torch.chunk(self.act(self.norm(y)), 2, dim=1)
 
@@ -78,18 +79,24 @@ class ComplexRatioBlock(nn.Module):
 
 # ============================================================
 # DYNAMIC SUBBAND NET
-# (computed on the untiled band, so a tile's gate sees neighboring
-#  content, clean tiles stop getting gains they don't want)
-# ============================================================
+# polar complex gain: G = exp(u) * e^{i*theta}
+# u < 0 unbounded attenuation, u > 0 capped by boost_cap
+# zero-init head -> u = v = 0 -> G = 1 exactly (identity at init)
+# polar complex gain: G = exp(u) * e^{i*theta}
+# u < 0 unbounded attenuation, u > 0 capped by boost_cap
+# zero-init head -> u = v = 0 -> G = 1 exactly (identity at init)
 class DynamicSubbandNet(nn.Module):
-    def __init__(self, in_ch=3, base=32, num_blocks=6, alpha=4.0,
-                 use_checkpoint=True, tile_size=64, active_ratio=0.25):
+    def __init__(self, in_ch=3, base=32, num_blocks=6,
+                 use_checkpoint=True, tile_size=64, active_ratio=0.25,
+                 boost_cap=2.0):
         super().__init__()
         self.in_ch = in_ch
-        self.alpha = alpha
         self.use_checkpoint = use_checkpoint
         self.tile_size = tile_size
         self.active_ratio = active_ratio
+        self.boost_cap = boost_cap
+        # compile-friendly k: int-only math, no SymFloat promotion
+        self._ratio_pct = max(1, int(round(active_ratio * 100)))
 
         self.embed = nn.Conv2d(2 * in_ch, 2 * base, 3, padding=1)
         self.norm = nn.GroupNorm(8, 2 * base)
@@ -98,22 +105,27 @@ class DynamicSubbandNet(nn.Module):
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
 
-        # global mask: same shapes as v1/v3 mask_net, so warm-start copies it
+        # mask gates the deviation from identity, starts open.
+        # computed at half res (it's a smooth 5x5-RF map) -> cheap
         self.mask_net = nn.Sequential(
             nn.Conv2d(2 * in_ch, base, 3, padding=1), nn.GELU(),
             nn.Conv2d(base, in_ch, 1), nn.Sigmoid()
         )
+        nn.init.zeros_(self.mask_net[2].weight)
+        nn.init.constant_(self.mask_net[2].bias, 3.0)
 
     def forward(self, Fr, Fi):
         N, C, H, W = Fr.shape
         T = self.tile_size
 
-        # global mask on the untiled band (context across tiles)
-        mask = self.mask_net(torch.cat([Fr, Fi], dim=1))
+        with torch.autocast(device_type=Fr.device.type, enabled=self.training):
+            mi = F.interpolate(torch.cat([Fr, Fi], dim=1),
+                               size=(H // 2, W // 2), mode='area')
+            m = self.mask_net(mi)
+        mask = F.interpolate(m, size=(H, W), mode='bilinear')
 
-        # pad to tile multiple (tile_size)
         pad_h = (T - H % T) % T
-        pad_w = (W % T) % T
+        pad_w = (T - W % T) % T
         if pad_h > 0 or pad_w > 0:
             Fr_p = F.pad(Fr, (0, pad_w, 0, pad_h), mode='reflect')
             Fi_p = F.pad(Fi, (0, pad_w, 0, pad_h), mode='reflect')
@@ -123,21 +135,19 @@ class DynamicSubbandNet(nn.Module):
         H_pad, W_pad = Fr_p.shape[-2:]
         H_t, W_t = H_pad // T, W_pad // T
 
-        # tile F and mask together
         def tiles(x):
             return x.view(N, C, H_t, T, W_t, T).permute(0, 2, 4, 1, 3, 5).reshape(-1, C, T, T)
         Fr_t, Fi_t, M_t = tiles(Fr_p), tiles(Fi_p), tiles(M_p)
 
-        # hard routing on tile energy (unchanged)
+        # hard routing: one avg_pool over |F|, int-only k
         with torch.no_grad():
-            mag = torch.sqrt(Fr_t**2 + Fi_t**2 + 1e-8)
-            tile_energy = mag.mean(dim=(1, 2, 3))
-            k = max(1, int(len(tile_energy) * self.active_ratio))
+            mag = torch.sqrt(Fr_p.float() ** 2 + Fi_p.float() ** 2 + 1e-8)
+            tile_energy = F.avg_pool2d(mag, T).mean(1).flatten()
+            k = max(1, (tile_energy.shape[0] * self._ratio_pct) // 100)
             _, active_idx = torch.topk(tile_energy, k)
 
         Fr_a, Fi_a, M_a = Fr_t[active_idx], Fi_t[active_idx], M_t[active_idx]
 
-        # process active tiles only
         with torch.autocast(device_type=Fr.device.type, enabled=self.training):
             h = F.gelu(self.norm(self.embed(torch.cat([Fr_a, Fi_a], dim=1))))
             Hr, Hi = torch.chunk(h, 2, dim=1)
@@ -148,35 +158,33 @@ class DynamicSubbandNet(nn.Module):
                     Hr, Hi = blk(Hr, Hi)
             d = self.head(torch.cat([Hr, Hi], dim=1))
 
-        dr = d[:, :C].float()
-        di = d[:, C:].float()
+        # M=0 -> u=v=0 -> G=1
+        u = d[:, :C].float() * M_a
+        v = d[:, C:].float() * M_a
 
-        # gains: global mask scales the deviation from identity
-        G_real_a = 1.0 + M_a * self.alpha * torch.tanh(dr)
-        G_imag_a =        M_a * self.alpha * torch.tanh(di)
+        log_gain = torch.where(u >= 0,
+                               self.boost_cap * torch.tanh(u / self.boost_cap), u)
+        theta = math.pi * torch.tanh(v)
+        G_a = torch.polar(torch.exp(log_gain), theta)
 
         # scatter back (inactive tiles stay identity)
-        G_real_t = torch.ones_like(Fr_t)
-        G_imag_t = torch.zeros_like(Fi_t)
-        G_real_t[active_idx] = G_real_a
-        G_imag_t[active_idx] = G_imag_a
+        G_t = torch.complex(torch.ones_like(Fr_t), torch.zeros_like(Fi_t))
+        G_t[active_idx] = G_a
 
         def untiles(x):
             return x.view(N, H_t, W_t, C, T, T).permute(0, 3, 1, 4, 2, 5).reshape(N, C, H_pad, W_pad)
-        G_real, G_imag = untiles(G_real_t), untiles(G_imag_t)
+        G = untiles(G_t)
 
         if pad_h > 0 or pad_w > 0:
-            G_real = G_real[..., :H, :W]
-            G_imag = G_imag[..., :H, :W]
-        return torch.complex(G_real, G_imag)
+            G = G[..., :H, :W]
+        return G
 
 class CoarseSubbandNet(nn.Module):
-    """Gain net for level >= 2 bands. Same complex-gain idea as the subnet,
-    no tiling (bands are small at 1/8 res). Zero-init head => identity at load."""
-    def __init__(self, in_ch=3, base=24, num_blocks=2, alpha=2.0):
+    """Gain net for level >= 2 bands. Same polar gain, no tiling."""
+    def __init__(self, in_ch=3, base=24, num_blocks=2, boost_cap=1.5):
         super().__init__()
         self.in_ch = in_ch
-        self.alpha = alpha
+        self.boost_cap = boost_cap
         self.embed = nn.Conv2d(2 * in_ch, 2 * base, 3, padding=1)
         self.norm = nn.GroupNorm(8, 2 * base)
         self.blocks = nn.ModuleList([ComplexRatioBlock(base) for _ in range(num_blocks)])
@@ -190,9 +198,10 @@ class CoarseSubbandNet(nn.Module):
         for blk in self.blocks:
             Hr, Hi = blk(Hr, Hi)
         d = self.head(torch.cat([Hr, Hi], dim=1))
-        dr, di = d[:, :self.in_ch], d[:, self.in_ch:]
-        return torch.complex(1.0 + self.alpha * torch.tanh(dr),
-                             self.alpha * torch.tanh(di))
+        u, v = d[:, :self.in_ch], d[:, self.in_ch:]
+        log_gain = torch.where(u >= 0,
+                               self.boost_cap * torch.tanh(u / self.boost_cap), u)
+        return torch.polar(torch.exp(log_gain), math.pi * torch.tanh(v))
 
 class LowpassNet(nn.Module):
     def __init__(self, in_ch=3, base=64, num_blocks=8):
@@ -223,22 +232,22 @@ class LowpassNet(nn.Module):
         return yl + self.head(h)
 
 class MirageNet(nn.Module):
-    def __init__(self, in_ch=3, base=32, num_blocks=6, alpha=4.0, levels=3,
+    def __init__(self, in_ch=3, base=32, num_blocks=6, levels=3,
                  use_checkpoint=True, tile_size=64, active_ratio=0.25,
-                 lp_blocks=8, coarse_base=24, coarse_blocks=2):
+                 boost_cap=2.0, lp_base=64, lp_blocks=8,
+                 coarse_base=24, coarse_blocks=2):
         super().__init__()
-        self.alpha = alpha
         self.levels = levels
         self.dwt = DTCWTForward(J=levels)
         self.iwt = DTCWTInverse()
-        self.lowpass_net = LowpassNet(in_ch=in_ch, base=64, num_blocks=lp_blocks)
+        self.lowpass_net_ = LowpassNet(in_ch=in_ch, base=lp_base, num_blocks=lp_blocks)
         self.subnet = DynamicSubbandNet(
-            in_ch, base, num_blocks, alpha,
+            in_ch, base, num_blocks,
             use_checkpoint=use_checkpoint, tile_size=tile_size,
-            active_ratio=active_ratio)
+            active_ratio=active_ratio, boost_cap=boost_cap)
         # one net per coarse level (levels-2 of them; 1 when levels=3)
         self.coarse_nets = nn.ModuleList([
-            CoarseSubbandNet(in_ch, coarse_base, coarse_blocks, alpha=2.0)
+            CoarseSubbandNet(in_ch, coarse_base, coarse_blocks, boost_cap=1.5)
             for _ in range(max(0, levels - 2))])
         # tiny pixel-space residual head (catches non-band-limited leftovers)
         self.refine = nn.Sequential(
@@ -268,7 +277,7 @@ class MirageNet(nn.Module):
 
             yh_out.append(decanon_y(c2y(c * G), tag))
 
-        yl_out = self.lowpass_net(yl)
+        yl_out = self.lowpass_net_(yl)
         cleaned = self.iwt((yl_out, yh_out))
         if torch.is_complex(cleaned):
             cleaned = cleaned.real
@@ -314,12 +323,16 @@ class RefreshGate(nn.Module):
 
 class StreamingMirageNet(nn.Module):
     def __init__(self, tau=0.5, base=32, blocks=6, levels=3,
-                 use_checkpoint=True, tile_size=64, active_ratio=0.25, alpha=0.5):
+                 use_checkpoint=True, tile_size=64, active_ratio=0.25,
+                 boost_cap=2.0, lp_base=64, lp_blocks=8,
+                 coarse_base=24, coarse_blocks=2):
         super().__init__()
         self.core = MirageNet(
             base=base, num_blocks=blocks, levels=levels,
             use_checkpoint=use_checkpoint, tile_size=tile_size,
-            active_ratio=active_ratio, alpha=alpha)
+            active_ratio=active_ratio, boost_cap=boost_cap,
+            lp_base=lp_base, lp_blocks=lp_blocks,
+            coarse_base=coarse_base, coarse_blocks=coarse_blocks)
         self.gate = RefreshGate(in_ch=3)
         self.updater = DeltaUpdater(in_ch=3)
         self.tau = tau

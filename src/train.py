@@ -59,7 +59,7 @@ def forward_pass_core(noisy_batch, clean_batch, model, device, state=None, call_
 
     # 10% identity training (clean, clean), 90% (clean, noise)
     # so the model learns not to corrupt clean images
-    if torch.rand(1).item() < 0.05:
+    if model.training() and torch.rand(1).item() < 0.05:
         all_frames = all_clean.clone()
     else:
         all_frames = noisy_batch.to(device, non_blocking=True)
