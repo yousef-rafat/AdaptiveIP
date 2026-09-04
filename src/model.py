@@ -1,10 +1,11 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 # ============================================================
-# ADAPTIVE I/P STREAMING WRAPPER
-# core-agnostic: wrap any frozen image-to-image nn.Module and learn
-# when to refresh (I-frame, full core) vs cheap P-frame delta update
+# ADAPTIVE I/P STREAMING WRAPPER (HF-core version)
+# core_fn: frozen callable (B,3,s,s) [0-1 RGB] -> (B,state_ch,s,s)
+# normalization, fp16 and output resize handled inside run_core
 
 class DeltaUpdater(nn.Module):
     """P-frame path: sparse residual correction of the cached output."""
@@ -43,13 +44,16 @@ class RefreshGate(nn.Module):
 
 
 class StreamingNet(nn.Module):
-    def __init__(self, core, tau=0.5, in_ch=3, out_ch=3, clamp_out=True):
+    def __init__(self, core_fn, state_ch, size, in_ch=3, up_base=16, tau=0.5):
         super().__init__()
-        self.core = core
-        self.gate = RefreshGate(in_ch=in_ch)
-        self.updater = DeltaUpdater(in_ch=in_ch, out_ch=out_ch)
+        self.core_fn = core_fn
+        self.state_ch = state_ch
+        self.size = size
         self.tau = tau
-        self.clamp_out = clamp_out
+        self.gate = RefreshGate(in_ch=in_ch)
+        self.updater = DeltaUpdater(in_ch=in_ch, out_ch=state_ch, base=up_base)
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
         self.reset()
 
     def count_parameters(self):
@@ -60,26 +64,31 @@ class StreamingNet(nn.Module):
         self.frame_prev = None
         self.core_calls = 0
 
+    def resize(self, frame):
+        return F.interpolate(frame.float(), size=(self.size, self.size),
+                             mode="bilinear", align_corners=False)
+
     @torch.no_grad()
-    def step(self, frame, force_refresh=False):
+    def run_core(self, f01):
+        return self.core_fn((f01 - self.mean) / self.std).float()
+
+    @torch.no_grad()
+    def step(self, frame01, force_refresh=False):
         """deployment path: the core runs ONLY on refresh frames"""
-        B = frame.shape[0]
-        z = (frame - self.frame_prev).abs() if self.frame_prev is not None else frame
+        f = self.resize(frame01)
+        z = (f - self.frame_prev).abs() if self.frame_prev is not None else f
         first = self.g_prev is None
 
-        r = torch.ones(B, 1, 1, 1, device=frame.device) if first else self.gate(z)
+        r = torch.ones(f.shape[0], 1, 1, 1, device=f.device) if first else self.gate(z)
         refresh = first or force_refresh or bool((r > self.tau).any())
 
         if refresh:
-            with torch.autocast("cuda", enabled=frame.is_cuda):
-                g = self.core(frame).float()
+            g = self.run_core(f)
             self.core_calls += 1
         else:
             delta, M = self.updater(z, self.g_prev)
             g = self.g_prev + M * delta
-        if self.clamp_out:
-            g = g.clamp(0.0, 1.0)
 
         self.g_prev = g
-        self.frame_prev = frame
+        self.frame_prev = f
         return g, r

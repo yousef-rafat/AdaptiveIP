@@ -1,16 +1,10 @@
-import os, glob, shutil, tempfile
 import torch
 import numpy as np
-import turbojpeg
-import threading
 from decord import VideoReader
 from datasets import load_dataset
+from huggingface_hub import HfApi
 from huggingface_hub import HfFileSystem
-from concurrent.futures import ThreadPoolExecutor
-from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE
-
-VIDEO_EXT = (".mp4", ".webm", ".mov", ".mkv", ".avi")
-FRAME_EXT = (".jpg", ".jpeg")
+from huggingface_hub import hf_hub_download
 
 def _mp4_clip(vr, size, max_frames, augment):
     T = len(vr)
@@ -36,29 +30,40 @@ def _mp4_clip(vr, size, max_frames, augment):
     return clip
 
 class HFStreamingVideos(torch.utils.data.IterableDataset):
-    def __init__(self, repo_id, split="train", size=512, max_frames=None,
-                 max_videos=None, max_bytes=None, video_key="video",
-                 augment=False, token=None):
-        self.ds = load_dataset(repo_id, split=split, streaming=True, token=token)
+    """mp4s from a hub dataset repo. mode="paths": repo of raw video files
+    (DAVIS). mode="rows": parquet rows whose video_key is a repo-relative
+    path (LLaVA-Video-178K). files download once via the hub cache."""
+    def __init__(self, repo_id, mode="rows", split="train", size=512,
+                 max_frames=None, augment=True, video_key="video",
+                 filter_fn=None, token=None, rank=0, world=1):
+        self.repo, self.mode, self.split = repo_id, mode, split
         self.size, self.max_frames, self.augment = size, max_frames, augment
-        self.max_videos, self.max_bytes, self.video_key = max_videos, max_bytes, video_key
+        self.video_key, self.filter_fn = video_key, filter_fn
+        self.token, self.rank, self.world = token, rank, world
+
+    def _paths(self):
+        if self.mode == "paths":
+            for f in HfApi(token=self.token).list_repo_files(self.repo, repo_type="dataset"):
+                if f.lower().endswith((".mp4", ".webm")) and \
+                   (self.filter_fn is None or self.filter_fn(f)):
+                    yield f
+        else:
+            ds = load_dataset(self.repo, split=self.split, streaming=True, token=self.token)
+            ds = ds.shuffle(buffer_size=512, seed=0)
+            for row in ds:
+                yield row[self.video_key]
 
     def __iter__(self):
-        seen, total_bytes = 0, 0
-        for sample in self.ds:
-            blob = sample[self.video_key]
-            data = blob["bytes"] if isinstance(blob, dict) else blob
-            total_bytes += len(data)
-            seen += 1
-            if self.max_videos is not None and seen > self.max_videos:
-                return
-            if self.max_bytes is not None and total_bytes > self.max_bytes and seen > 1:
-                return
-
-            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
-                f.write(data)
+        info = torch.utils.data.get_worker_info()
+        nw = info.num_workers if info else 1
+        wid = info.id if info else 0
+        shard, nshards = self.rank * nw + wid, self.world * nw
+        for j, path in enumerate(self._paths()):
+            if j % nshards != shard:      # row-level sharding: no download on skipped rows
+                continue
             try:
-                vr = VideoReader(f.name, num_threads=0)
+                local = hf_hub_download(self.repo, path, repo_type="dataset", token=self.token)
+                vr = VideoReader(local, num_threads=0)
                 yield _mp4_clip(vr, self.size, self.max_frames, self.augment)
-            finally:
-                os.remove(f.name)
+            except Exception:
+                continue

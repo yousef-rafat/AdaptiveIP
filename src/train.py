@@ -83,7 +83,8 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
     for t in range(T):
         ft = f[:, t]
         z = (ft - frame_prev).abs() if frame_prev is not None else torch.zeros_like(ft)
-        teacher = model.run_core(ft)                      # full-compute reference, detached
+
+        teacher = model.run_core(ft)
         r = model.gate(z)
 
         if g_prev is None:
@@ -161,19 +162,14 @@ def train():
 
     core_fn, state_ch, size, name = load_core(args.model, args.task, args.size)
     model = StreamingNet(core_fn, state_ch, size, tau=0.5).to(device)
+
     chunk = args.chunk or (4 if state_ch <= 8 else 2)
     save_name = f"ip_{name}.safetensors"
 
-    # any video dataset works now; moiré set is just footage
-    data_path = ("/kaggle/input/datasets/yousefr/vid-moire-iphone/train/target",
-                 "/kaggle/input/datasets/yousefr/vid-moire-iphone/train/source")
-    val_path = ("/kaggle/input/datasets/yousefr/vid-moire-iphone/test/target",
-                "/kaggle/input/datasets/yousefr/vid-moire-iphone/test/source")
-
-    dataset = MirageDataset(data_path, size=1024, is_video=True, ram_cache_gigs=13.0,
-                            world_size=world_size, local_rank=local_rank, agument=True)
-    val_dataset = MirageDataset(val_path, size=1024, is_video=True, ram_cache_gigs=0.0,
-                                world_size=world_size, local_rank=local_rank, agument=False)
+    train_dataset_n = "lmms-lab/LLaVA-Video-178K"
+    val_dataset_n = "emirkisa/DAVIS-2017-480p-mp4"
+    dataset = HFStreamingVideos(train_dataset_n)
+    val_dataset = HFStreamingVideos(val_dataset_n)
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
     loader_args = {
         "pin_memory": True, "num_workers": 4, "persistent_workers": True, "prefetch_factor": 4, "batch_size": 1
@@ -185,14 +181,17 @@ def train():
     for n_, p in model.named_parameters():
         if not p.requires_grad: continue
         (no_decay if p.ndim <= 1 or "bias" in n_ else decay).append(p)
+
     optimizer = SOAP([{"params": decay, "weight_decay": 1e-3, "lr": 1e-3},
                       {"params": no_decay, "weight_decay": 0.0, "lr": 1e-3}])
+
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     trainable = [p for p in model.parameters() if p.requires_grad]
 
     TAUS = [0.3, 0.5, 0.7]
     INTERVALS = [2, 3, 4, 6, 8, 12]
     TEACHER_DECAY = 5
+    TRAINING_SAMPLES = 2_000
     best_val = None
 
     if local_rank == 0:
@@ -205,13 +204,13 @@ def train():
         model.train()
         smoothed = None
 
-        for i, (_, noisy_img) in enumerate(dataset):
-            T = noisy_img.shape[1]
+        for i, img in enumerate(dataset):
+            T = img.shape[1]
             n_seg = max(1, math.ceil(T / chunk))
             state = None
             optimizer.zero_grad()
             for t0 in range(0, T, chunk):
-                out = forward_pass_streaming(noisy_img[:, t0:t0 + chunk], model, device,
+                out = forward_pass_streaming(img[:, t0:t0 + chunk], model, device,
                                              state=state, teacher_prob=teacher_prob,
                                              lambda_budget=args.lambda_budget,
                                              target_r=args.target_r)
@@ -225,11 +224,14 @@ def train():
                     p.grad = torch.zeros_like(p)
                 elif not torch.isfinite(p.grad).all():
                     nan_flag.fill_(1.0)
+
             dist.all_reduce(nan_flag, op=dist.ReduceOp.MAX)
             if nan_flag.item() > 0:
                 print(f"[skip] nan at epoch {epoch} step {i}")
                 optimizer.zero_grad()
                 continue
+        
+            # averaging over the world_size due to not using model(x)
             for p in trainable:
                 dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
                 p.grad /= world_size
@@ -237,8 +239,11 @@ def train():
             optimizer.step()
             optimizer.zero_grad()
 
-            l = out.loss.detach().item()
-            smoothed = l if smoothed is None else smoothed * 0.95 + 0.05 * l
+            loss = out.loss.detach().item()
+            smoothed = loss if smoothed is None else smoothed * 0.95 + 0.05 * loss
+
+            if TRAINING_SAMPLES == i:
+                break
 
         if local_rank == 0:
             print(f"Epoch {epoch} | Loss: {smoothed:.5f} | tp: {teacher_prob:.2f}", flush=True)
@@ -248,15 +253,17 @@ def train():
         model.eval()
         agg = {}
         with torch.no_grad():
-            for i, (_, noisy_img) in enumerate(val_dataset):
-                if i >= args.eval_videos: break
-                frames = normalized_float(noisy_img.to(device))
+            for i, img in enumerate(val_dataset):
+                if i >= args.eval_videos: 
+                    break
+                frames = normalized_float(img.to(device, non_blocking=True))
                 for tau in TAUS:
                     mt, rr = hard_eval_video(model, frames, tau=tau)
                     agg.setdefault(("learned", tau), []).append((mt, rr))
                 for k in INTERVALS:
                     mt, rr = hard_eval_video(model, frames, interval=k)
                     agg.setdefault(("fixed", k), []).append((mt, rr))
+
         if local_rank == 0:
             for key in sorted(agg.keys(), key=lambda k: k[0]):
                 vals = agg[key]
@@ -275,9 +282,9 @@ def train():
         rows = []
         model.eval()
         with torch.no_grad():
-            for i, (_, noisy_img) in enumerate(val_dataset):
+            for i, img in enumerate(val_dataset):
                 if i >= 30: break
-                frames = normalized_float(noisy_img.to(device))
+                frames = normalized_float(img.to(device, non_blocking=True))
                 for tau in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
                     mt, rr = hard_eval_video(model, frames, tau=tau)
                     rows.append(("learned", f"tau={tau}", mt, rr))
