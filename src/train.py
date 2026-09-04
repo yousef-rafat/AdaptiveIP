@@ -109,15 +109,14 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         frame_prev = ft
 
     cleaned = torch.stack(cleaned_frames, dim=1)
+    loss, stats = None, None
     if call_loss:
         recon_mean = recon / T
         avg_r = budget / max(budget_count, 1)
         loss = recon_mean + lambda_budget * torch.relu(avg_r - target_r)
         stats = {"recon": recon_mean.item(), "avg_r": avg_r.item(), "teacher_prob": teacher_prob}
-        return MirageReturn(cleaned, loss, stats,
-            state={"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
-                   "frame_prev": frame_prev})
-    return MirageReturn(cleaned,
+
+    return MirageReturn(cleaned, loss, stats,
         state={"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
                "frame_prev": frame_prev})
 
@@ -138,7 +137,7 @@ def hard_eval_video(model, frames01, tau=None, interval=None):
     out = torch.stack(outs, 1)
     return F.mse_loss(out.float(), full).item(), model.core_calls / T
 
-def to01(x):
+def normalized_float(x):
     x = x.float()
     return x / 255.0 if x.max() > 1.5 else x
 
@@ -176,8 +175,9 @@ def train():
     val_dataset = MirageDataset(val_path, size=1024, is_video=True, ram_cache_gigs=0.0,
                                 world_size=world_size, local_rank=local_rank, agument=False)
     train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
-    loader_args = {"pin_memory": True, "num_workers": 4, "persistent_workers": True,
-                   "prefetch_factor": 4, "batch_size": 1}
+    loader_args = {
+        "pin_memory": True, "num_workers": 4, "persistent_workers": True, "prefetch_factor": 4, "batch_size": 1
+    }
     dataset = torch.utils.data.DataLoader(dataset, **loader_args, sampler=train_sampler)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **loader_args, shuffle=False)
 
@@ -250,7 +250,7 @@ def train():
         with torch.no_grad():
             for i, (_, noisy_img) in enumerate(val_dataset):
                 if i >= args.eval_videos: break
-                frames = to01(noisy_img.to(device))
+                frames = normalized_float(noisy_img.to(device))
                 for tau in TAUS:
                     mt, rr = hard_eval_video(model, frames, tau=tau)
                     agg.setdefault(("learned", tau), []).append((mt, rr))
@@ -277,7 +277,7 @@ def train():
         with torch.no_grad():
             for i, (_, noisy_img) in enumerate(val_dataset):
                 if i >= 30: break
-                frames = to01(noisy_img.to(device))
+                frames = normalized_float(noisy_img.to(device))
                 for tau in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
                     mt, rr = hard_eval_video(model, frames, tau=tau)
                     rows.append(("learned", f"tau={tau}", mt, rr))
