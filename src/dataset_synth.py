@@ -33,13 +33,14 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
     """mp4s from a hub dataset repo. mode="paths": repo of raw video files
     (DAVIS). mode="rows": parquet rows whose video_key is a repo-relative
     path (LLaVA-Video-178K). files download once via the hub cache."""
-    def __init__(self, repo_id, mode="rows", split="train", size=512,
+    def __init__(self, repo_id, mode="rows", config=None, split="train", size=512,
                  max_frames=None, augment=True, video_key="video",
                  filter_fn=None, token=None, rank=0, world=1):
         self.repo, self.mode, self.split = repo_id, mode, split
         self.size, self.max_frames, self.augment = size, max_frames, augment
         self.video_key, self.filter_fn = video_key, filter_fn
         self.token, self.rank, self.world = token, rank, world
+        self.config = config
 
     def _paths(self):
         if self.mode == "paths":
@@ -48,7 +49,7 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
                    (self.filter_fn is None or self.filter_fn(f)):
                     yield f
         else:
-            ds = load_dataset(self.repo, split=self.split, streaming=True, token=self.token)
+            ds = load_dataset(self.repo, self.config, split=self.split, streaming=True, token=self.token)
             ds = ds.shuffle(buffer_size=512, seed=0)
             for row in ds:
                 yield row[self.video_key]
@@ -65,5 +66,6 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
                 local = hf_hub_download(self.repo, path, repo_type="dataset", token=self.token)
                 vr = VideoReader(local, num_threads=0)
                 yield _mp4_clip(vr, self.size, self.max_frames, self.augment)
-            except Exception:
+            except Exception as e:
+                print("Exception: ", e)
                 continue

@@ -10,7 +10,7 @@ import torch.distributed as dist
 import matplotlib.pyplot as plt
 from soap import SOAP
 from dataclasses import dataclass
-from dataset_synth import MirageDataset
+from dataset_synth import HFStreamingVideos
 from safetensors.torch import save_file
 from model import StreamingNet
 from huggingface_hub import HfApi, create_repo
@@ -78,13 +78,15 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         frame_prev = state["frame_prev"]
 
     recon = budget = 0.0; budget_count = 0; cleaned_frames = []
+    teachers = model.run_core(f.reshape(B * T, C, model.size, model.size)) \
+                  .view(B, T, model.state_ch, model.size, model.size)
 
     # rolling state, teacher = frozen core's own output (label-free, universal)
     for t in range(T):
         ft = f[:, t]
         z = (ft - frame_prev).abs() if frame_prev is not None else torch.zeros_like(ft)
 
-        teacher = model.run_core(ft)
+        teacher = teachers[:, t]
         r = model.gate(z)
 
         if g_prev is None:
@@ -152,6 +154,7 @@ def train():
     ap.add_argument("--lambda-budget", type=float, default=0.1)
     ap.add_argument("--target-r", type=float, default=0.35)
     ap.add_argument("--eval-videos", type=int, default=8)
+    ap.add_argument("--num-samples", type=int, default=1_000)
     args = ap.parse_args()
 
     world_size = int(os.environ["WORLD_SIZE"])
@@ -159,22 +162,27 @@ def train():
     dist.init_process_group(backend="nccl", world_size=world_size, rank=local_rank)
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
+    torch.manual_seed(1234)
 
     core_fn, state_ch, size, name = load_core(args.model, args.task, args.size)
-    model = StreamingNet(core_fn, state_ch, size, tau=0.5).to(device)
+    model = StreamingNet(core_fn, state_ch, size, tau=0.5,
+                     up_base=64 if state_ch > 8 else 16).to(device)
 
     chunk = args.chunk or (4 if state_ch <= 8 else 2)
     save_name = f"ip_{name}.safetensors"
 
-    train_dataset_n = "lmms-lab/LLaVA-Video-178K"
-    val_dataset_n = "emirkisa/DAVIS-2017-480p-mp4"
-    dataset = HFStreamingVideos(train_dataset_n)
-    val_dataset = HFStreamingVideos(val_dataset_n)
-    train_sampler = torch.utils.data.distributed.DistributedSampler(dataset, shuffle=True)
+    dataset = HFStreamingVideos("lmms-lab/LLaVA-Video-178K", mode="rows", config="0_30_s_youtube_v0_1",
+                                 size=512, max_frames=16, augment=True, token=HF_TOKEN,
+                                 rank=local_rank, world=world_size)
+
+    val_dataset = HFStreamingVideos("emirkisa/DAVIS-2017-480p-mp4", mode="paths",
+                                     size=512, max_frames=None, augment=False, token=HF_TOKEN,
+                                     filter_fn=lambda p: "_raw_" in p)
+
     loader_args = {
-        "pin_memory": True, "num_workers": 4, "persistent_workers": True, "prefetch_factor": 4, "batch_size": 1
+        "pin_memory": True, "num_workers": 4, "prefetch_factor": 4, "batch_size": 1
     }
-    dataset = torch.utils.data.DataLoader(dataset, **loader_args, sampler=train_sampler)
+    dataset = torch.utils.data.DataLoader(dataset, **loader_args)
     val_dataset = torch.utils.data.DataLoader(val_dataset, **loader_args, shuffle=False)
 
     decay, no_decay = [], []
@@ -191,7 +199,7 @@ def train():
     TAUS = [0.3, 0.5, 0.7]
     INTERVALS = [2, 3, 4, 6, 8, 12]
     TEACHER_DECAY = 5
-    TRAINING_SAMPLES = 2_000
+    TRAINING_SAMPLES = args.num_samples
     best_val = None
 
     if local_rank == 0:
