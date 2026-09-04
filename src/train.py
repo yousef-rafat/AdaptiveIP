@@ -21,15 +21,18 @@ HF_REPO_ID = "yousefg/mirage"
 MODELS = {
     "segformer-b0":    ("nvidia/segformer-b0-finetuned-ade-512-512", "segmentation", 512),
     "segformer-b5":    ("nvidia/segformer-b5-finetuned-ade-640-640", "segmentation", 640),
-    "dpt-large":       ("Intel/dpt-large",                            "depth",        384),
-    "depth-anything-l":("depth-anything/Depth-Anything-V2-Large-hf",  "depth",        518),
+    "dpt-large":       ("Intel/dpt-large",                           "depth",        384),
+    "da3-giant":       ("depth-anything/DA3-GIANT-1.1",              "da3",          518),
+    "moge-3-vitl":     ("Ruicheng/moge-3-vitl",                      "geometry",     518),
 }
 
 def load_core(name, task=None, size=None):
     """any HF dense prediction model -> (core_fn, state_ch, size)"""
     if name in MODELS:
         repo, task, size = MODELS[name]
-    assert task and size, "unknown model: pass --task and --size"
+    
+    _mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+    _std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 
     if task == "segmentation":
         from transformers import SegformerForSemanticSegmentation
@@ -45,8 +48,60 @@ def load_core(name, task=None, size=None):
             d = raw.predicted_depth
             if d.dim() == 3: d = d.unsqueeze(1)
             return F.interpolate(d.float(), size=hw, mode="bilinear", align_corners=False)
-    else:
-        raise ValueError(f"unsupported task: {task}")
+    elif task == "da3":
+        # pip install: git clone https://github.com/ByteDance-Seed/depth-anything-3 && pip install -e .
+        from depth_anything_3.api import DepthAnything3
+        m = DepthAnything3.from_pretrained(repo)
+        m = m.to(dtype=torch.float16)
+        m.eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        state_ch = 1
+
+        def core_fn(x):
+            # our pipeline sends ImageNet-normalized (B,3,H,W) tensors
+            # DA3's inference() expects numpy (H,W,C) in [0,1] — convert
+            x_raw = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
+            imgs = [img.permute(1, 2, 0).cpu().numpy() for img in x_raw]
+            pred = m.inference(imgs)
+            depth = pred.depth
+            if not isinstance(depth, torch.Tensor):
+                depth = torch.from_numpy(depth)
+            if depth.dim() == 2:   depth = depth.unsqueeze(0).unsqueeze(0)
+            elif depth.dim() == 3: depth = depth.unsqueeze(1)  # (N,H,W) -> (N,1,H,W)
+            depth = depth.to(x.device).float()
+            if depth.shape[-2:] != x.shape[-2:]:
+                depth = F.interpolate(depth, size=x.shape[-2:],
+                                      mode="bilinear", align_corners=False)
+            return depth
+        return core_fn, state_ch, size, name
+
+    elif task == "geometry":
+        # MoGe-3: metric point maps, normal maps, FOV
+        # pip install: git clone https://github.com/microsoft/MoGe && pip install -e .
+        from moge.model.v3 import MoGeModel
+        m = MoGeModel.from_pretrained(repo)
+        m = m.to(dtype=torch.float16)
+        m.eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        state_ch = 3
+
+        def core_fn(x):
+            # our pipeline sends ImageNet-normalized (B,3,H,W) tensors
+            # MoGe-3 expects (3, H, W) with values in [0, 1] — convert
+            x_raw = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
+            imgs = [img for img in x_raw]
+            out = m.infer(imgs)  # list of dicts
+            # out[i] is a dict: points (H,W,3), depth (H,W), intrinsics (3,3), mask (H,W), normal (H,W,3)
+            pts = torch.stack([torch.from_numpy(o["points"]).permute(2, 0, 1) for o in out])
+            pts = pts.to(x.device).float()
+            if pts.shape[-2:] != x.shape[-2:]:
+                pts = F.interpolate(pts, size=x.shape[-2:],
+                                    mode="bilinear", align_corners=False)
+            return pts
+
+        return core_fn, state_ch, size, name
 
     m.eval()
     for p in m.parameters():
@@ -126,8 +181,9 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
 @torch.no_grad()
 def hard_eval_video(model, frames01, tau=None, interval=None):
     """true inference path. returns (mse vs full-compute, refresh rate)."""
-    B, T = frames01.shape[:2]
-    full = torch.stack([model.run_core(model.resize(frames01[:, t])) for t in range(T)], 1)
+    B, T, C = frames01.shape[:3]
+    full = model.run_core(frames01.reshape(B * T, C, model.size, model.size))\
+        .view(B, T, model.state_ch, model.size, model.size)
 
     model.reset()
     if tau is not None:
@@ -207,7 +263,6 @@ def train():
               f"wrapper params {model.count_parameters():,}", flush=True)
 
     for epoch in range(1, args.epochs + 1):
-        train_sampler.set_epoch(epoch)
         teacher_prob = max(0.0, 1.0 - (epoch - 1) / float(TEACHER_DECAY))
         model.train()
         smoothed = None
@@ -258,6 +313,8 @@ def train():
         scheduler.step()
 
         # hard inference eval: learned gate vs fixed schedule, matched budgets
+        if local_rank != 0:
+            dist.barrier(); continue
         model.eval()
         agg = {}
         with torch.no_grad():
