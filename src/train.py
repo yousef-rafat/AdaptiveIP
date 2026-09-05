@@ -53,6 +53,7 @@ def load_core(name, task=None, size=None):
         from depth_anything_3.api import DepthAnything3
         m = DepthAnything3.from_pretrained(repo)
         m = m.to(dtype=torch.float16)
+        m = torch.compile(m, dynamic=False)
         m.eval()
         for p in m.parameters():
             p.requires_grad_(False)
@@ -82,6 +83,7 @@ def load_core(name, task=None, size=None):
         from moge.model.v3 import MoGeModel
         m = MoGeModel.from_pretrained(repo)
         m = m.to(dtype=torch.float16)
+        m = torch.compile(m, dynamic=False)
         m.eval()
         for p in m.parameters():
             p.requires_grad_(False)
@@ -103,6 +105,7 @@ def load_core(name, task=None, size=None):
 
         return core_fn, state_ch, size, name
 
+    m = torch.compile(m, dynamic=False)
     m.eval()
     for p in m.parameters():
         p.requires_grad_(False)
@@ -157,7 +160,10 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
 
         cleaned_frames.append(g)
         if call_loss:
-            recon = recon + F.mse_loss(g, teacher)
+            if not hasattr(model, "teacher_scale") or model.teacher_scale is None:
+                with torch.no_grad():
+                    model.teacher_scale = teacher.std().clamp_min(1e-6).item()
+            recon = recon + F.mse_loss(g, teacher) / (model.teacher_scale ** 2)
             if g_prev is not None:
                 budget = budget + r.mean()
                 budget_count += 1
@@ -186,14 +192,18 @@ def hard_eval_video(model, frames01, tau=None, interval=None):
         .view(B, T, model.state_ch, model.size, model.size)
 
     model.reset()
+    old_tau = model.tau
     if tau is not None:
         model.tau = tau
+    elif interval is not None:
+        model.tau = float("inf")   # gate never triggers: pure fixed schedule
     outs = []
     for t in range(T):
         force = (interval is not None) and (t % interval == 0)
         g, _ = model.step(frames01[:, t], force_refresh=force)
         outs.append(g)
     out = torch.stack(outs, 1)
+    model.tau = old_tau
     return F.mse_loss(out.float(), full).item(), model.core_calls / T
 
 def normalized_float(x):
@@ -319,27 +329,35 @@ def train():
         agg = {}
         with torch.no_grad():
             for i, img in enumerate(val_dataset):
-                if i >= args.eval_videos: 
+                if i >= args.eval_videos:
                     break
+                if i % world_size != local_rank:
+                    continue
                 frames = normalized_float(img.to(device, non_blocking=True))
                 for tau in TAUS:
                     mt, rr = hard_eval_video(model, frames, tau=tau)
                     agg.setdefault(("learned", tau), []).append((mt, rr))
                 for k in INTERVALS:
                     mt, rr = hard_eval_video(model, frames, interval=k)
-                    agg.setdefault(("fixed", k), []).append((mt, rr))
+                    agg.setdefault(("fixed", k), []).append((mt, [rr]))
 
+        gathered = [None] * world_size
+        dist.all_gather_object(gathered, agg)
         if local_rank == 0:
+            for g_ in gathered:
+                for key, val in g_.items():
+                    agg.setdefault(key, []).extend(val)
             for key in sorted(agg.keys(), key=lambda k: k[0]):
                 vals = agg[key]
                 mt = sum(v[0] for v in vals) / len(vals)
                 rr = sum(v[1] for v in vals) / len(vals)
                 print(f"  [{key[0]:>6}] {key[1]:>3}: vs-teacher {mt:.6f} | "
                       f"refresh {100 * rr:5.1f}%", flush=True)
-            val_m = sum(v[0] for v in agg[("learned", 0.5)]) / args.eval_videos
+            val_m = sum(v[0] for v in agg[("learned", 0.5)]) / len(agg[("learned", 0.5)])
             if best_val is None or val_m < best_val:
                 best_val = val_m
                 save_file(model.state_dict(), "model_best.safetensors")
+        dist.barrier()
         model.train()
 
     # final benchmark sweep
@@ -357,7 +375,7 @@ def train():
                     mt, rr = hard_eval_video(model, frames, interval=k)
                     rows.append(("fixed", f"every={k}", mt, rr))
 
-        with open("ip_benchmark.csv", "w", newline="") as fcsv:
+        with open(f"ip_benchmark-{name}.csv", "w", newline="") as fcsv:
             w = csv.writer(fcsv)
             w.writerow(["mode", "setting", "mse_vs_full_compute", "refresh_rate"])
             w.writerows(rows)
@@ -374,7 +392,7 @@ def train():
         save_file(model.state_dict(), save_name)
         api = HfApi(token=HF_TOKEN)
         create_repo(HF_REPO_ID, token=HF_TOKEN, exist_ok=True, repo_type="model")
-        for f_ in (save_name, "ip_benchmark.csv"):
+        for f_ in (save_name, f"ip_benchmark-{name}.csv"):
             api.upload_file(path_or_fileobj=f_, path_in_repo=os.path.basename(f_),
                             repo_id=HF_REPO_ID, token=HF_TOKEN)
         print(f"saved {save_name}, ip_benchmark.csv, ip_curve.png", flush=True)

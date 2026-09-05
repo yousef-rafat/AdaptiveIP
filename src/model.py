@@ -70,6 +70,10 @@ class StreamingNet(nn.Module):
 
     @torch.no_grad()
     def run_core(self, f01):
+        if f01.dtype == torch.uint8:
+            f01 = f01.float() / 255.0
+        else:
+            f01 = f01.float()
         return self.core_fn((f01 - self.mean) / self.std).float()
 
     @torch.no_grad()
