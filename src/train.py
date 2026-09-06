@@ -2,6 +2,8 @@ import os
 os.makedirs("/kaggle/working/torch_kernel_cache", exist_ok=True)
 os.environ["TORCH_KERNEL_CACHE_DIR"] = "/kaggle/working/torch_kernel_cache"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+os.environ["TQDM_DISABLE"] = "1"
 
 import math, csv, argparse
 import torch
@@ -26,7 +28,7 @@ MODELS = {
     "moge-3-vitl":     ("Ruicheng/moge-3-vitl",                      "geometry",     518),
 }
 
-def load_core(name, task=None, size=None):
+def load_core(name, task=None, size=None, device="cuda"):
     """any HF dense prediction model -> (core_fn, state_ch, size)"""
     if name in MODELS:
         repo, task, size = MODELS[name]
@@ -36,13 +38,13 @@ def load_core(name, task=None, size=None):
 
     if task == "segmentation":
         from transformers import SegformerForSemanticSegmentation
-        m = SegformerForSemanticSegmentation.from_pretrained(repo, torch_dtype=torch.float16)
+        m = SegformerForSemanticSegmentation.from_pretrained(repo, torch_dtype=torch.float16).to(device)
         state_ch = m.config.num_labels
         def post(raw, hw):
             return F.interpolate(raw.logits.float(), size=hw, mode="bilinear", align_corners=False)
     elif task == "depth":
         from transformers import AutoModelForDepthEstimation
-        m = AutoModelForDepthEstimation.from_pretrained(repo, torch_dtype=torch.float16)
+        m = AutoModelForDepthEstimation.from_pretrained(repo, torch_dtype=torch.float16).to(device)
         state_ch = 1
         def post(raw, hw):
             d = raw.predicted_depth
@@ -185,11 +187,11 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
                "frame_prev": frame_prev})
 
 @torch.no_grad()
-def hard_eval_video(model, frames01, tau=None, interval=None):
+def hard_eval_video(model, frames01, tau=None, interval=None, chunk=4):
     """true inference path. returns (mse vs full-compute, refresh rate)."""
-    B, T, C = frames01.shape[:3]
-    full = model.run_core(frames01.reshape(B * T, C, model.size, model.size))\
-        .view(B, T, model.state_ch, model.size, model.size)
+    B, T, C, H, W = frames01.shape
+    flat = model.resize(frames01.reshape(B * T, C, H, W)) \
+                .view(B, T, C, model.size, model.size)
 
     model.reset()
     old_tau = model.tau
@@ -197,14 +199,17 @@ def hard_eval_video(model, frames01, tau=None, interval=None):
         model.tau = tau
     elif interval is not None:
         model.tau = float("inf")   # gate never triggers: pure fixed schedule
-    outs = []
-    for t in range(T):
-        force = (interval is not None) and (t % interval == 0)
-        g, _ = model.step(frames01[:, t], force_refresh=force)
-        outs.append(g)
-    out = torch.stack(outs, 1)
-    model.tau = old_tau
-    return F.mse_loss(out.float(), full).item(), model.core_calls / T
+    se, n = 0.0, 0
+    for t0 in range(0, T, chunk):
+        t1 = min(t0 + chunk, T)
+        gs = [model.step(frames01[:, t],
+                         force_refresh=(interval is not None and t % interval == 0))[0]
+              for t in range(t0, t1)]
+        g_chunk = torch.stack(gs, dim=1).reshape(-1, model.state_ch, model.size, model.size)
+        full_chunk = model.run_core(flat[:, t0:t1].reshape(-1, C, model.size, model.size))
+        se = se + F.mse_loss(g_chunk, full_chunk, reduction="sum")
+        n += g_chunk.numel()
+    return (se / n).item(), model.core_calls / T
 
 def normalized_float(x):
     x = x.float()
@@ -230,20 +235,22 @@ def train():
     torch.cuda.set_device(device)
     torch.manual_seed(1234)
 
-    core_fn, state_ch, size, name = load_core(args.model, args.task, args.size)
+    core_fn, state_ch, size, name = load_core(args.model, args.task, args.size, device=f"cuda:{local_rank}")
     model = StreamingNet(core_fn, state_ch, size, tau=0.5,
                      up_base=64 if state_ch > 8 else 16).to(device)
 
     chunk = args.chunk or (4 if state_ch <= 8 else 2)
     save_name = f"ip_{name}.safetensors"
 
-    dataset = HFStreamingVideos("lmms-lab/LLaVA-Video-178K", mode="rows", config="0_30_s_youtube_v0_1",
-                                 size=512, max_frames=16, augment=True, token=HF_TOKEN,
-                                 rank=local_rank, world=world_size)
+    dataset = HFStreamingVideos("Mhara/kinetics400", mode="paths", size=512, max_frames=16,
+                                augment=True, token=HF_TOKEN,
+                                rank=local_rank, world=world_size,
+                                filter_fn=lambda p: p.startswith("train/"))
 
     val_dataset = HFStreamingVideos("emirkisa/DAVIS-2017-480p-mp4", mode="paths",
-                                     size=512, max_frames=None, augment=False, token=HF_TOKEN,
-                                     filter_fn=lambda p: "_raw_" in p)
+                                    size=512, max_frames=None, augment=False, token=HF_TOKEN,
+                                    rank=local_rank, world=world_size,
+                                    filter_fn=lambda p: "_raw_" in p)
 
     loader_args = {
         "pin_memory": True, "num_workers": 4, "prefetch_factor": 4, "batch_size": 1
@@ -264,7 +271,7 @@ def train():
 
     TAUS = [0.3, 0.5, 0.7]
     INTERVALS = [2, 3, 4, 6, 8, 12]
-    TEACHER_DECAY = 5
+    TEACHER_DECAY = args.epochs - 1
     TRAINING_SAMPLES = args.num_samples
     best_val = None
 
@@ -315,16 +322,16 @@ def train():
             loss = out.loss.detach().item()
             smoothed = loss if smoothed is None else smoothed * 0.95 + 0.05 * loss
 
-            if TRAINING_SAMPLES == i:
+            if i + 1 >= TRAINING_SAMPLES:
                 break
 
         if local_rank == 0:
-            print(f"Epoch {epoch} | Loss: {smoothed:.5f} | tp: {teacher_prob:.2f}", flush=True)
+            s = out.stats
+            print(f"Epoch {epoch} | Loss: {smoothed:.5f} | "
+                  f"recon: {s['recon']:.5f} | avg_r: {s['avg_r']:.3f} | tp: {teacher_prob:.2f}", flush=True)
         scheduler.step()
 
         # hard inference eval: learned gate vs fixed schedule, matched budgets
-        if local_rank != 0:
-            dist.barrier(); continue
         model.eval()
         agg = {}
         with torch.no_grad():
@@ -335,11 +342,11 @@ def train():
                     continue
                 frames = normalized_float(img.to(device, non_blocking=True))
                 for tau in TAUS:
-                    mt, rr = hard_eval_video(model, frames, tau=tau)
+                    mt, rr = hard_eval_video(model, frames, tau=tau, chunk=chunk)
                     agg.setdefault(("learned", tau), []).append((mt, rr))
                 for k in INTERVALS:
-                    mt, rr = hard_eval_video(model, frames, interval=k)
-                    agg.setdefault(("fixed", k), []).append((mt, [rr]))
+                    mt, rr = hard_eval_video(model, frames, interval=k, chunk=chunk)
+                    agg.setdefault(("fixed", k), []).append((mt, rr))
 
         gathered = [None] * world_size
         dist.all_gather_object(gathered, agg)
@@ -369,10 +376,10 @@ def train():
                 if i >= 30: break
                 frames = normalized_float(img.to(device, non_blocking=True))
                 for tau in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
-                    mt, rr = hard_eval_video(model, frames, tau=tau)
+                    mt, rr = hard_eval_video(model, frames, tau=tau, chunk=chunk)
                     rows.append(("learned", f"tau={tau}", mt, rr))
                 for k in INTERVALS:
-                    mt, rr = hard_eval_video(model, frames, interval=k)
+                    mt, rr = hard_eval_video(model, frames, interval=k, chunk=chunk)
                     rows.append(("fixed", f"every={k}", mt, rr))
 
         with open(f"ip_benchmark-{name}.csv", "w", newline="") as fcsv:
