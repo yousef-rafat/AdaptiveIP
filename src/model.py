@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ============================================================
-# ADAPTIVE I/P STREAMING WRAPPER (HF-core version)
+# ADAPTIVE I/P STREAMING WRAPPER
 # core_fn: frozen callable (B,3,s,s) [0-1 RGB] -> (B,state_ch,s,s)
 # normalization, fp16 and output resize handled inside run_core
 
@@ -28,7 +28,7 @@ class DeltaUpdater(nn.Module):
 
 
 class RefreshGate(nn.Module):
-    """refresh probability from input change."""
+    """refresh probability from input change (+ accumulated motion, fed by StreamingNet)."""
     def __init__(self, in_ch=3, hid=8):
         super().__init__()
         self.net = nn.Sequential(
@@ -50,7 +50,7 @@ class StreamingNet(nn.Module):
         self.state_ch = state_ch
         self.size = size
         self.tau = tau
-        self.gate = RefreshGate(in_ch=in_ch)
+        self.gate = RefreshGate(in_ch=in_ch + 1)   # +1 channel for accumulated motion
         self.updater = DeltaUpdater(in_ch=in_ch, out_ch=state_ch, base=up_base)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
@@ -63,6 +63,14 @@ class StreamingNet(nn.Module):
         self.g_prev = None
         self.frame_prev = None
         self.core_calls = 0
+        # accumulated |Δframe| since last refresh
+        self.cum = None
+
+    def gate_in(self, z, cum):
+        """NEW: gate input = [z, normalized cum]. cum is clamped to [0,8]/8 —
+        saturation just means 'very stale', which is max refresh signal, so fine."""
+        c = cum.clamp(max=8.0).div(8.0).view(-1, 1, 1, 1).expand(-1, 1, z.shape[-2], z.shape[-1])
+        return torch.cat([z, c], 1)
 
     def resize(self, frame):
         return F.interpolate(frame.float(), size=(self.size, self.size),
@@ -77,22 +85,27 @@ class StreamingNet(nn.Module):
         return self.core_fn((f01 - self.mean) / self.std).float()
 
     @torch.no_grad()
-    def step(self, frame01, force_refresh=False):
-        """deployment path: the core runs ONLY on refresh frames"""
+    def step(self, frame01, force_refresh=False, tau=None):
+        """deployment path: the core runs only on refresh frames"""
         f = self.resize(frame01)
         z = (f - self.frame_prev).abs() if self.frame_prev is not None else f
         first = self.g_prev is None
+        if self.cum is None:
+            self.cum = torch.zeros(f.shape[0], device=f.device)
 
-        r = torch.ones(f.shape[0], 1, 1, 1, device=f.device) if first else self.gate(z)
-        refresh = first or force_refresh or bool((r > self.tau).any())
+        thr = self.tau if tau is None else tau
+        r = torch.ones(f.shape[0], 1, 1, 1, device=f.device) if first else self.gate(self.gate_in(z, self.cum))
+        refresh = first or force_refresh or bool((r > thr).any())
 
         if refresh:
             g = self.run_core(f)
             self.core_calls += 1
+            self.cum = torch.zeros_like(self.cum)
         else:
             delta, M = self.updater(z, self.g_prev)
             g = self.g_prev + M * delta
+            self.cum = self.cum + z.mean(dim=(1, 2, 3))
 
         self.g_prev = g
         self.frame_prev = f
-        return g, r
+        return g, refresh

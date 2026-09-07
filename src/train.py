@@ -133,9 +133,10 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
 
     if state is None:
         g_prev = cleaned_hat_prev = frame_prev = None
+        cum = torch.zeros(B, device=device)
     else:
         g_prev = state["g_prev"]; cleaned_hat_prev = state["cleaned_hat_prev"]
-        frame_prev = state["frame_prev"]
+        frame_prev = state["frame_prev"]; cum = state["cum"]
 
     recon = budget = 0.0; budget_count = 0; cleaned_frames = []
     teachers = model.run_core(f.reshape(B * T, C, model.size, model.size)) \
@@ -147,18 +148,27 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         z = (ft - frame_prev).abs() if frame_prev is not None else torch.zeros_like(ft)
 
         teacher = teachers[:, t]
-        r = model.gate(z)
 
         if g_prev is None:
             r = torch.ones(B, 1, 1, 1, device=device)
             g = teacher
+            refresh = torch.ones(B, 1, 1, 1, device=device, dtype=torch.bool)
+            g_hard = teacher
+            cum = torch.zeros(B, device=device)
         else:
+            r = model.gate(model.gate_in(z, cum))
             tp = teacher_prob if model.training else 0.0
             use_teacher = torch.rand(B, 1, 1, 1, device=device) < tp
             g_prev_choice = torch.where(use_teacher, cleaned_hat_prev, g_prev)
 
             delta, M = model.updater(z, g_prev_choice)
-            g = r * teacher + (1 - r) * (g_prev_choice + M * delta)
+            prop = g_prev_choice + M * delta
+            g = r * teacher + (1 - r) * prop
+            refresh = r > target_r
+            g_hard = torch.where(refresh, teacher, prop)
+            cum = torch.where(refresh.view(-1),
+                              torch.zeros_like(cum),
+                              cum + z.mean(dim=(1, 2, 3)))
 
         cleaned_frames.append(g)
         if call_loss:
@@ -170,7 +180,7 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
                 budget = budget + r.mean()
                 budget_count += 1
 
-        g_prev = g.detach()
+        g_prev = g_hard.detach()
         cleaned_hat_prev = teacher
         frame_prev = ft
 
@@ -180,31 +190,36 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         recon_mean = recon / T
         avg_r = budget / max(budget_count, 1)
         loss = recon_mean + lambda_budget * torch.relu(avg_r - target_r)
-        stats = {"recon": recon_mean.item(), "avg_r": avg_r.item(), "teacher_prob": teacher_prob}
+        stats = {"recon": recon_mean.item(), "avg_r": avg_r.item(),
+                 "refresh_rate": refresh.float().mean().item(),   # NEW: realized rate (1 line, delete if unwanted)
+                 "teacher_prob": teacher_prob}
 
     return MirageReturn(cleaned, loss, stats,
         state={"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
-               "frame_prev": frame_prev})
+               "frame_prev": frame_prev, "cum": cum})
 
 @torch.no_grad()
-def hard_eval_video(model, frames01, tau=None, interval=None, chunk=4):
-    """true inference path. returns (mse vs full-compute, refresh rate)."""
+def hard_eval_video(model, frames01, tau=None, interval=None, max_gap=None, chunk=4):
+    """true inference path. returns (mse vs full-compute, refresh rate).
+    interval=k: pure fixed schedule every k frames (gate silenced).
+    max_gap: hard refresh floor on top of the learned gate (hybrid safety net)."""
     B, T, C, H, W = frames01.shape
     flat = model.resize(frames01.reshape(B * T, C, H, W)) \
                 .view(B, T, C, model.size, model.size)
 
     model.reset()
-    old_tau = model.tau
-    if tau is not None:
-        model.tau = tau
-    elif interval is not None:
-        model.tau = float("inf")   # gate never triggers: pure fixed schedule
-    se, n = 0.0, 0
+    gate_tau = float("inf") if interval is not None else tau  # silence gate in fixed mode
+    gap, se, n = 0, 0.0, 0
+
     for t0 in range(0, T, chunk):
         t1 = min(t0 + chunk, T)
-        gs = [model.step(frames01[:, t],
-                         force_refresh=(interval is not None and t % interval == 0))[0]
-              for t in range(t0, t1)]
+        gs = []
+        for t in range(t0, t1):
+            force = (interval is not None and gap >= interval - 1) or \
+                    (max_gap is not None and gap >= max_gap - 1)
+            g, refreshed = model.step(frames01[:, t], force_refresh=force, tau=gate_tau)
+            gs.append(g)
+            gap = 0 if refreshed else gap + 1
         g_chunk = torch.stack(gs, dim=1).reshape(-1, model.state_ch, model.size, model.size)
         full_chunk = model.run_core(flat[:, t0:t1].reshape(-1, C, model.size, model.size))
         se = se + F.mse_loss(g_chunk, full_chunk, reduction="sum")
