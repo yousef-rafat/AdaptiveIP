@@ -132,10 +132,11 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
     f = model.resize(frames.view(B * T, C, H, W)).view(B, T, C, model.size, model.size)
 
     if state is None:
-        g_prev = cleaned_hat_prev = frame_prev = None
+        g_ref = cleaned_hat_prev = frame_prev = None
+        acc_flow = None
     else:
-        g_prev = state["g_prev"]; cleaned_hat_prev = state["cleaned_hat_prev"]
-        frame_prev = state["frame_prev"]
+        g_ref = state["g_ref"]; cleaned_hat_prev = state["cleaned_hat_prev"]
+        frame_prev = state["frame_prev"]; acc_flow = state["acc_flow"]
 
     recon = budget = 0.0; budget_count = 0; refresh_sum = 0.0; cleaned_frames = []
     teachers = model.run_core(f.reshape(B * T, C, model.size, model.size)) \
@@ -145,26 +146,31 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
     for t in range(T):
         ft = f[:, t]
         z = (ft - frame_prev).abs() if frame_prev is not None else torch.zeros_like(ft)
-        flow = block_flow(frame_prev, ft) if frame_prev is not None else None
+        flow, conf = block_flow(frame_prev, ft) if frame_prev is not None else (None, None)
         teacher = teachers[:, t]
+        first = g_ref is None
 
-        if g_prev is None:
+        if first:
             r = torch.ones(B, 1, 1, 1, device=device)
             g = teacher
             refresh = torch.ones(B, 1, 1, 1, device=device, dtype=torch.bool)
-            g_hard = teacher
         else:
-            r = model.gate(model.gate_in(z, flow))
+            r = model.gate(model.gate_in(z, flow, acc_flow, conf))
             tp = teacher_prob if model.training else 0.0
             use_teacher = torch.rand(B, 1, 1, 1, device=device) < tp
-            g_prev_choice = torch.where(use_teacher, cleaned_hat_prev, g_prev)
 
-            g_anchor = model.warp(g_prev_choice, flow)
+            # we accumulate all the the previous flows because of tiny errors from bilinear inter
+            hard_acc = acc_flow + flow
+            anchor = torch.where(use_teacher, cleaned_hat_prev, g_ref)
+            acc = torch.where(use_teacher, flow, hard_acc)
+
+            g_anchor = model.warp(anchor, acc)
             delta, M = model.updater(z, g_anchor)
             prop = g_anchor + M * delta
             g = r * teacher + (1 - r) * prop
             refresh = r > target_r
-            g_hard = torch.where(refresh, teacher, prop)
+            g_ref = torch.where(refresh, teacher, g_ref)
+            acc_flow = torch.where(refresh, torch.zeros_like(hard_acc), hard_acc)
 
         cleaned_frames.append(g)
         if call_loss:
@@ -173,11 +179,13 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
                     model.teacher_scale = teacher.std().clamp_min(1e-6).item()
             recon = recon + F.mse_loss(g, teacher) / (model.teacher_scale ** 2)
             refresh_sum = refresh_sum + refresh.sum()
-            if g_prev is not None:
+            if not first:
                 budget = budget + r.mean()
                 budget_count += 1
 
-        g_prev = g_hard.detach()
+        if first:
+            g_ref = teacher
+            acc_flow = torch.zeros(B, 2, model.size, model.size, device=device)
         cleaned_hat_prev = teacher
         frame_prev = ft
 
@@ -191,8 +199,8 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
                  "refresh_rate": (refresh_sum / T).item(), "teacher_prob": teacher_prob}
 
     return MirageReturn(cleaned, loss, stats,
-        state={"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
-               "frame_prev": frame_prev})
+        state={"g_ref": g_ref, "cleaned_hat_prev": cleaned_hat_prev,
+               "frame_prev": frame_prev, "acc_flow": acc_flow})
 
 @torch.no_grad()
 def hard_eval_video(model, frames01, tau=None, interval=None, max_gap=None, chunk=4):

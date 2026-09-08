@@ -55,7 +55,8 @@ def block_flow(prev, cur, pool=4, win=16, conf_min=0.25):
     nb = v2.reshape(v2.shape[0], -1).norm(dim=1)
     conf = (peak / (na * nb + 1e-6)).view(B, gh, gw)   # normalized peak in [0, 1]
     flow = flow * (conf > conf_min).unsqueeze(1)       # weak windows -> 0 flow
-    return F.interpolate(flow.float(), size=(H, W), mode="bilinear", align_corners=False)
+    flow = F.interpolate(flow.float(), size=(H, W), mode="bilinear", align_corners=False)
+    return flow, conf.mean((1, 2))
 
 class DeltaUpdater(nn.Module):
     """P-frame path: sparse residual correction of the motion-compensated output."""
@@ -100,7 +101,7 @@ class StreamingNet(nn.Module):
         self.state_ch = state_ch
         self.size = size
         self.tau = tau
-        self.gate = RefreshGate(in_ch=in_ch + 2)
+        self.gate = RefreshGate(in_ch=in_ch + 4)
         self.updater = DeltaUpdater(in_ch=in_ch, out_ch=state_ch, base=up_base)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
@@ -113,14 +114,21 @@ class StreamingNet(nn.Module):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def reset(self):
-        self.g_prev = None
+        self.g_ref = None
         self.frame_prev = None
         self.core_calls = 0
+        self.acc_flow = None
 
-    def gate_in(self, z, flow):
-        """[z | flow/16] — appearance change + motion, 5 channels."""
+    def gate_in(self, z, flow, acc_flow, conf):
+        """[z | flow/16 | |acc_flow|/32 | conf] — appearance, motion,
+        tracked displacement since anchor (staleness), warp reliability."""
+        B = z.shape[0]
         f = torch.zeros_like(z[:, :2]) if flow is None else flow / 16.0
-        return torch.cat([z, f], 1)
+        st = (torch.zeros_like(z[:, :1]) if acc_flow is None else
+              acc_flow.abs().mean(1, keepdim=True).clamp(max=32.0) / 32.0)
+        c = torch.ones(B, device=z.device) if conf is None else conf
+        c = c.view(B, 1, 1, 1).expand(B, 1, z.shape[-2], z.shape[-1])
+        return torch.cat([z, f, st, c], 1)
 
     def warp(self, g, flow):
         """motion-compensate a cached state (aligned to frame t-1) onto frame t."""
@@ -147,24 +155,26 @@ class StreamingNet(nn.Module):
         """deployment path: the core runs ONLY on refresh frames"""
         f = self.resize(frame01)
         z = (f - self.frame_prev).abs() if self.frame_prev is not None else f
-        flow = block_flow(self.frame_prev, f) if self.frame_prev is not None else None
-        first = self.g_prev is None
+        flow, conf = block_flow(self.frame_prev, f) if self.frame_prev is not None else (None, None)
+        first = self.g_ref is None
         thr = self.tau if tau is None else tau
 
         if first:
             r = torch.ones(f.shape[0], 1, 1, 1, device=f.device)
         else:
-            r = self.gate(self.gate_in(z, flow))
+            r = self.gate(self.gate_in(z, flow, self.acc_flow, conf))
         refresh = first or force_refresh or bool((r > thr).any())
 
         if refresh:
             g = self.run_core(f)
             self.core_calls += 1
+            self.g_ref = g
+            self.acc_flow = torch.zeros(f.shape[0], 2, self.size, self.size, device=f.device)
         else:
-            g_anchor = self.warp(self.g_prev, flow)
+            self.acc_flow = self.acc_flow + flow
+            g_anchor = self.warp(self.g_ref, self.acc_flow)
             delta, M = self.updater(z, g_anchor)
             g = g_anchor + M * delta
 
-        self.g_prev = g
         self.frame_prev = f
         return g, refresh
