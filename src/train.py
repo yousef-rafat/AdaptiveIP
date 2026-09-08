@@ -5,16 +5,16 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TQDM_DISABLE"] = "1"
 
-import math, csv, argparse
 import torch
-import torch.nn.functional as F
-import torch.distributed as dist
-import matplotlib.pyplot as plt
 from soap import SOAP
+import math, csv, argparse
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import torch.distributed as dist
 from dataclasses import dataclass
-from dataset_synth import HFStreamingVideos
 from safetensors.torch import save_file
-from model import StreamingNet
+from model import StreamingNet, block_flow
+from dataset_synth import HFStreamingVideos
 from huggingface_hub import HfApi, create_repo
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
@@ -133,12 +133,11 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
 
     if state is None:
         g_prev = cleaned_hat_prev = frame_prev = None
-        cum = torch.zeros(B, device=device)
     else:
         g_prev = state["g_prev"]; cleaned_hat_prev = state["cleaned_hat_prev"]
-        frame_prev = state["frame_prev"]; cum = state["cum"]
+        frame_prev = state["frame_prev"]
 
-    recon = budget = 0.0; budget_count = 0; cleaned_frames = []
+    recon = budget = 0.0; budget_count = 0; refresh_sum = 0.0; cleaned_frames = []
     teachers = model.run_core(f.reshape(B * T, C, model.size, model.size)) \
                   .view(B, T, model.state_ch, model.size, model.size)
 
@@ -146,7 +145,7 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
     for t in range(T):
         ft = f[:, t]
         z = (ft - frame_prev).abs() if frame_prev is not None else torch.zeros_like(ft)
-
+        flow = block_flow(frame_prev, ft) if frame_prev is not None else None
         teacher = teachers[:, t]
 
         if g_prev is None:
@@ -154,21 +153,18 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
             g = teacher
             refresh = torch.ones(B, 1, 1, 1, device=device, dtype=torch.bool)
             g_hard = teacher
-            cum = torch.zeros(B, device=device)
         else:
-            r = model.gate(model.gate_in(z, cum))
+            r = model.gate(model.gate_in(z, flow))
             tp = teacher_prob if model.training else 0.0
             use_teacher = torch.rand(B, 1, 1, 1, device=device) < tp
             g_prev_choice = torch.where(use_teacher, cleaned_hat_prev, g_prev)
 
-            delta, M = model.updater(z, g_prev_choice)
-            prop = g_prev_choice + M * delta
+            g_anchor = model.warp(g_prev_choice, flow)
+            delta, M = model.updater(z, g_anchor)
+            prop = g_anchor + M * delta
             g = r * teacher + (1 - r) * prop
             refresh = r > target_r
             g_hard = torch.where(refresh, teacher, prop)
-            cum = torch.where(refresh.view(-1),
-                              torch.zeros_like(cum),
-                              cum + z.mean(dim=(1, 2, 3)))
 
         cleaned_frames.append(g)
         if call_loss:
@@ -176,6 +172,7 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
                 with torch.no_grad():
                     model.teacher_scale = teacher.std().clamp_min(1e-6).item()
             recon = recon + F.mse_loss(g, teacher) / (model.teacher_scale ** 2)
+            refresh_sum = refresh_sum + refresh.sum()
             if g_prev is not None:
                 budget = budget + r.mean()
                 budget_count += 1
@@ -191,12 +188,11 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         avg_r = budget / max(budget_count, 1)
         loss = recon_mean + lambda_budget * torch.relu(avg_r - target_r)
         stats = {"recon": recon_mean.item(), "avg_r": avg_r.item(),
-                 "refresh_rate": refresh.float().mean().item(),   # NEW: realized rate (1 line, delete if unwanted)
-                 "teacher_prob": teacher_prob}
+                 "refresh_rate": (refresh_sum / T).item(), "teacher_prob": teacher_prob}
 
     return MirageReturn(cleaned, loss, stats,
         state={"g_prev": g_prev, "cleaned_hat_prev": cleaned_hat_prev,
-               "frame_prev": frame_prev, "cum": cum})
+               "frame_prev": frame_prev})
 
 @torch.no_grad()
 def hard_eval_video(model, frames01, tau=None, interval=None, max_gap=None, chunk=4):
@@ -241,6 +237,7 @@ def train():
     ap.add_argument("--target-r", type=float, default=0.35)
     ap.add_argument("--eval-videos", type=int, default=8)
     ap.add_argument("--num-samples", type=int, default=1_000)
+    ap.add_argument("--max-frames", type=int, default=16)
     args = ap.parse_args()
 
     world_size = int(os.environ["WORLD_SIZE"])
@@ -257,7 +254,7 @@ def train():
     chunk = args.chunk or (4 if state_ch <= 8 else 2)
     save_name = f"ip_{name}.safetensors"
 
-    dataset = HFStreamingVideos("Mhara/kinetics400", mode="paths", size=512, max_frames=16,
+    dataset = HFStreamingVideos("Mhara/kinetics400", mode="paths", size=512, max_frames=args.max_frames,
                                 augment=True, token=HF_TOKEN,
                                 rank=local_rank, world=world_size,
                                 filter_fn=lambda p: p.startswith("train/"))

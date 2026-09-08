@@ -2,13 +2,63 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# ============================================================
-# ADAPTIVE I/P STREAMING WRAPPER
-# core_fn: frozen callable (B,3,s,s) [0-1 RGB] -> (B,state_ch,s,s)
-# normalization, fp16 and output resize handled inside run_core
+@torch.no_grad()
+def block_flow(prev, cur, pool=4, win=16, conf_min=0.25):
+    # cross-correlation on FFTs with confidence gate
+    B, C, H, W = cur.shape
+    def gray(x):
+        return 0.299 * x[:, 0] + 0.587 * x[:, 1] + 0.114 * x[:, 2]
+
+    # turn to gray and apply a low-pass filter (reducing compute and removing color)
+    g1 = F.avg_pool2d(gray(prev)[:, None], pool)[:, 0]
+    g2 = F.avg_pool2d(gray(cur)[:, None], pool)[:, 0]
+
+    # split the frames into windows of win*win for locality
+    gh, gw = g1.shape[-2] // win, g1.shape[-1] // win
+    g1, g2 = g1[:, :gh * win, :gw * win], g2[:, :gh * win, :gw * win]
+    def wins(x):
+        return x.reshape(B, gh, win, gw, win).permute(0, 1, 3, 2, 4).reshape(-1, win, win)
+    v1, v2 = wins(g1), wins(g2)
+
+    # remove the dc componenet so difference in light won't matter
+    v1 = v1 - v1.mean((-2, -1), keepdim=True)
+    v2 = v2 - v2.mean((-2, -1), keepdim=True)
+
+    # use the cross-correlation in the freq domain
+    corr = torch.fft.irfft2(torch.fft.rfft2(v2).conj() * torch.fft.rfft2(v1), s=(win, win))
+    flat = corr.reshape(-1, win * win)
+    k = flat.argmax(1)
+    py, px = k // win, k % win
+    def at(di, dj):                                # circular neighbor of the peak
+        idx = ((py + di) % win) * win + ((px + dj) % win)
+        return flat.gather(1, idx.unsqueeze(1)).squeeze(1)
+    def subpx(a, b, d):                            # parabola on the correlation peak (a max)
+        den = a - 2 * b + d
+        off = torch.where(den < -1e-6, 0.5 * (a - d) / den.clamp_max(-1e-6),
+                          torch.zeros_like(den))
+        return off.clamp(-0.75, 0.75)
+
+    # find the brightest pixel in the map (best shift discovered) and 
+    # apply polynomial interpolation for smoothing (decreasing discretization error)
+    peak = at(0, 0)
+    oy = subpx(at(-1, 0), peak, at(1, 0))
+    ox = subpx(at(0, -1), peak, at(0, 1))
+
+    # handles circular wraping that occur in frequency domain
+    py = py - torch.where(py > win // 2, win, 0)
+    px = px - torch.where(px > win // 2, win, 0)
+    flow = torch.stack([px + ox, py + oy], dim=1).view(B, gh, gw, 2).permute(0, 3, 1, 2)
+    flow = flow * pool
+
+    # get the peak and normalize it to remove the energy parts from influencing
+    na = v1.reshape(v1.shape[0], -1).norm(dim=1)
+    nb = v2.reshape(v2.shape[0], -1).norm(dim=1)
+    conf = (peak / (na * nb + 1e-6)).view(B, gh, gw)   # normalized peak in [0, 1]
+    flow = flow * (conf > conf_min).unsqueeze(1)       # weak windows -> 0 flow
+    return F.interpolate(flow.float(), size=(H, W), mode="bilinear", align_corners=False)
 
 class DeltaUpdater(nn.Module):
-    """P-frame path: sparse residual correction of the cached output."""
+    """P-frame path: sparse residual correction of the motion-compensated output."""
     def __init__(self, in_ch=3, out_ch=3, base=16):
         super().__init__()
         self.out_ch = out_ch
@@ -28,7 +78,7 @@ class DeltaUpdater(nn.Module):
 
 
 class RefreshGate(nn.Module):
-    """refresh probability from input change (+ accumulated motion, fed by StreamingNet)."""
+    """refresh probability from input change + motion vectors (fed by StreamingNet)."""
     def __init__(self, in_ch=3, hid=8):
         super().__init__()
         self.net = nn.Sequential(
@@ -50,10 +100,13 @@ class StreamingNet(nn.Module):
         self.state_ch = state_ch
         self.size = size
         self.tau = tau
-        self.gate = RefreshGate(in_ch=in_ch + 1)   # +1 channel for accumulated motion
+        self.gate = RefreshGate(in_ch=in_ch + 2)
         self.updater = DeltaUpdater(in_ch=in_ch, out_ch=state_ch, base=up_base)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        ys, xs = torch.meshgrid(torch.linspace(-1, 1, size),
+                                torch.linspace(-1, 1, size), indexing="ij")
+        self.register_buffer("base_grid", torch.stack([xs, ys], -1).unsqueeze(0))
         self.reset()
 
     def count_parameters(self):
@@ -63,14 +116,19 @@ class StreamingNet(nn.Module):
         self.g_prev = None
         self.frame_prev = None
         self.core_calls = 0
-        # accumulated |Δframe| since last refresh
-        self.cum = None
 
-    def gate_in(self, z, cum):
-        """NEW: gate input = [z, normalized cum]. cum is clamped to [0,8]/8 —
-        saturation just means 'very stale', which is max refresh signal, so fine."""
-        c = cum.clamp(max=8.0).div(8.0).view(-1, 1, 1, 1).expand(-1, 1, z.shape[-2], z.shape[-1])
-        return torch.cat([z, c], 1)
+    def gate_in(self, z, flow):
+        """[z | flow/16] — appearance change + motion, 5 channels."""
+        f = torch.zeros_like(z[:, :2]) if flow is None else flow / 16.0
+        return torch.cat([z, f], 1)
+
+    def warp(self, g, flow):
+        """motion-compensate a cached state (aligned to frame t-1) onto frame t."""
+        if flow is None:
+            return g
+        grid = self.base_grid + flow.permute(0, 2, 3, 1) * (2.0 / (self.size - 1))
+        return F.grid_sample(g, grid, mode="bilinear",
+                             padding_mode="border", align_corners=True)
 
     def resize(self, frame):
         return F.interpolate(frame.float(), size=(self.size, self.size),
@@ -86,25 +144,26 @@ class StreamingNet(nn.Module):
 
     @torch.no_grad()
     def step(self, frame01, force_refresh=False, tau=None):
-        """deployment path: the core runs only on refresh frames"""
+        """deployment path: the core runs ONLY on refresh frames"""
         f = self.resize(frame01)
         z = (f - self.frame_prev).abs() if self.frame_prev is not None else f
+        flow = block_flow(self.frame_prev, f) if self.frame_prev is not None else None
         first = self.g_prev is None
-        if self.cum is None:
-            self.cum = torch.zeros(f.shape[0], device=f.device)
-
         thr = self.tau if tau is None else tau
-        r = torch.ones(f.shape[0], 1, 1, 1, device=f.device) if first else self.gate(self.gate_in(z, self.cum))
+
+        if first:
+            r = torch.ones(f.shape[0], 1, 1, 1, device=f.device)
+        else:
+            r = self.gate(self.gate_in(z, flow))
         refresh = first or force_refresh or bool((r > thr).any())
 
         if refresh:
             g = self.run_core(f)
             self.core_calls += 1
-            self.cum = torch.zeros_like(self.cum)
         else:
-            delta, M = self.updater(z, self.g_prev)
-            g = self.g_prev + M * delta
-            self.cum = self.cum + z.mean(dim=(1, 2, 3))
+            g_anchor = self.warp(self.g_prev, flow)
+            delta, M = self.updater(z, g_anchor)
+            g = g_anchor + M * delta
 
         self.g_prev = g
         self.frame_prev = f
