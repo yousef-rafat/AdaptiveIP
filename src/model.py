@@ -101,13 +101,15 @@ class StreamingNet(nn.Module):
         self.state_ch = state_ch
         self.size = size
         self.tau = tau
-        self.gate = RefreshGate(in_ch=in_ch + 4)
+        self.gate = RefreshGate(in_ch=in_ch + 5)
         self.updater = DeltaUpdater(in_ch=in_ch, out_ch=state_ch, base=up_base)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
         ys, xs = torch.meshgrid(torch.linspace(-1, 1, size),
                                 torch.linspace(-1, 1, size), indexing="ij")
         self.register_buffer("base_grid", torch.stack([xs, ys], -1).unsqueeze(0))
+
+        self.drift_scale = 4.0
         self.reset()
 
     def count_parameters(self):
@@ -118,17 +120,18 @@ class StreamingNet(nn.Module):
         self.frame_prev = None
         self.core_calls = 0
         self.acc_flow = None
+        self.acc_drift = None
 
-    def gate_in(self, z, flow, acc_flow, conf):
-        """[z | flow/16 | |acc_flow|/32 | conf] — appearance, motion,
-        tracked displacement since anchor (staleness), warp reliability."""
+    def gate_in(self, z, flow, acc_flow, conf, acc_drift):
         B = z.shape[0]
         f = torch.zeros_like(z[:, :2]) if flow is None else flow / 16.0
         st = (torch.zeros_like(z[:, :1]) if acc_flow is None else
               acc_flow.abs().mean(1, keepdim=True).clamp(max=32.0) / 32.0)
         c = torch.ones(B, device=z.device) if conf is None else conf
         c = c.view(B, 1, 1, 1).expand(B, 1, z.shape[-2], z.shape[-1])
-        return torch.cat([z, f, st, c], 1)
+        d = torch.zeros(B, device=z.device) if acc_drift is None else acc_drift.clamp(max=1.0)
+        d = d.view(B, 1, 1, 1).expand(B, 1, z.shape[-2], z.shape[-1])
+        return torch.cat([z, f, st, c, d], 1)
 
     def warp(self, g, flow):
         """motion-compensate a cached state (aligned to frame t-1) onto frame t."""
@@ -158,11 +161,13 @@ class StreamingNet(nn.Module):
         flow, conf = block_flow(self.frame_prev, f) if self.frame_prev is not None else (None, None)
         first = self.g_ref is None
         thr = self.tau if tau is None else tau
+        if self.acc_drift is None:
+            self.acc_drift = torch.zeros(f.shape[0], device=f.device)
 
         if first:
             r = torch.ones(f.shape[0], 1, 1, 1, device=f.device)
         else:
-            r = self.gate(self.gate_in(z, flow, self.acc_flow, conf))
+            r = self.gate(self.gate_in(z, flow, self.acc_flow, conf, self.acc_drift))
         refresh = first or force_refresh or bool((r > thr).any())
 
         if refresh:
@@ -170,11 +175,14 @@ class StreamingNet(nn.Module):
             self.core_calls += 1
             self.g_ref = g
             self.acc_flow = torch.zeros(f.shape[0], 2, self.size, self.size, device=f.device)
+            self.acc_drift = torch.zeros_like(self.acc_drift)
         else:
             self.acc_flow = self.acc_flow + flow
             g_anchor = self.warp(self.g_ref, self.acc_flow)
             delta, M = self.updater(z, g_anchor)
             g = g_anchor + M * delta
+            self.acc_drift = self.acc_drift + \
+                (M * delta).detach().abs().mean((1, 2, 3)) / self.drift_scale
 
         self.frame_prev = f
         return g, refresh

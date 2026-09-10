@@ -133,12 +133,14 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
 
     if state is None:
         g_ref = cleaned_hat_prev = frame_prev = None
-        acc_flow = None
+        acc_flow = acc_drift = None
     else:
         g_ref = state["g_ref"]; cleaned_hat_prev = state["cleaned_hat_prev"]
         frame_prev = state["frame_prev"]; acc_flow = state["acc_flow"]
+        acc_drift = state["acc_drift"]
 
     recon = budget = 0.0; budget_count = 0; refresh_sum = 0.0; cleaned_frames = []
+    drift_vals = []
     teachers = model.run_core(f.reshape(B * T, C, model.size, model.size)) \
                   .view(B, T, model.state_ch, model.size, model.size)
 
@@ -155,7 +157,7 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
             g = teacher
             refresh = torch.ones(B, 1, 1, 1, device=device, dtype=torch.bool)
         else:
-            r = model.gate(model.gate_in(z, flow, acc_flow, conf))
+            r = model.gate(model.gate_in(z, flow, acc_flow, conf, acc_drift))
             tp = teacher_prob if model.training else 0.0
             use_teacher = torch.rand(B, 1, 1, 1, device=device) < tp
 
@@ -172,6 +174,11 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
             g_ref = torch.where(refresh, teacher, g_ref)
             acc_flow = torch.where(refresh, torch.zeros_like(hard_acc), hard_acc)
 
+            # accumulate the residual's own work since the last refresh.
+            d_step = (M * delta).detach().abs().mean((1, 2, 3)) / model.drift_scale
+            acc_drift = torch.where(refresh.view(-1),
+                                     torch.zeros_like(d_step), acc_drift + d_step)
+
         cleaned_frames.append(g)
         if call_loss:
             if not hasattr(model, "teacher_scale") or model.teacher_scale is None:
@@ -186,6 +193,8 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         if first:
             g_ref = teacher
             acc_flow = torch.zeros(B, 2, model.size, model.size, device=device)
+            acc_drift = torch.zeros(B, device=device)
+        drift_vals.append(acc_drift)
         cleaned_hat_prev = teacher
         frame_prev = ft
 
@@ -196,31 +205,32 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         avg_r = budget / max(budget_count, 1)
         loss = recon_mean + lambda_budget * torch.relu(avg_r - target_r)
         stats = {"recon": recon_mean.item(), "avg_r": avg_r.item(),
-                 "refresh_rate": (refresh_sum / T).item(), "teacher_prob": teacher_prob}
+                 "refresh_rate": (refresh_sum / T).item(),
+                 "drift_p90": torch.stack(drift_vals).quantile(0.9).item(),
+                 "teacher_prob": teacher_prob}
 
     return MirageReturn(cleaned, loss, stats,
         state={"g_ref": g_ref, "cleaned_hat_prev": cleaned_hat_prev,
-               "frame_prev": frame_prev, "acc_flow": acc_flow})
+               "frame_prev": frame_prev, "acc_flow": acc_flow,
+               "acc_drift": acc_drift})
 
 @torch.no_grad()
 def hard_eval_video(model, frames01, tau=None, interval=None, max_gap=None, chunk=4):
-    """true inference path. returns (mse vs full-compute, refresh rate).
-    interval=k: pure fixed schedule every k frames (gate silenced).
-    max_gap: hard refresh floor on top of the learned gate (hybrid safety net)."""
+    """true inference path. returns (mse vs full-compute, refresh rate)."""
     B, T, C, H, W = frames01.shape
     flat = model.resize(frames01.reshape(B * T, C, H, W)) \
                 .view(B, T, C, model.size, model.size)
 
     model.reset()
-    gate_tau = float("inf") if interval is not None else tau  # silence gate in fixed mode
+    gate_tau = float("inf") if interval is not None else tau
     gap, se, n = 0, 0.0, 0
 
     for t0 in range(0, T, chunk):
         t1 = min(t0 + chunk, T)
         gs = []
         for t in range(t0, t1):
-            force = (interval is not None and gap >= interval - 1) or \
-                    (max_gap is not None and gap >= max_gap - 1)
+            k = interval if interval is not None else max_gap
+            force = (k is not None and gap >= k - 1)
             g, refreshed = model.step(frames01[:, t], force_refresh=force, tau=gate_tau)
             gs.append(g)
             gap = 0 if refreshed else gap + 1
@@ -256,8 +266,7 @@ def train():
     torch.manual_seed(1234)
 
     core_fn, state_ch, size, name = load_core(args.model, args.task, args.size, device=f"cuda:{local_rank}")
-    model = StreamingNet(core_fn, state_ch, size, tau=0.5,
-                     up_base=64 if state_ch > 8 else 16).to(device)
+    model = StreamingNet(core_fn, state_ch, size, tau=0.5, up_base=64).to(device)
 
     chunk = args.chunk or (4 if state_ch <= 8 else 2)
     save_name = f"ip_{name}.safetensors"
@@ -348,7 +357,7 @@ def train():
         if local_rank == 0:
             s = out.stats
             print(f"Epoch {epoch} | Loss: {smoothed:.5f} | "
-                  f"recon: {s['recon']:.5f} | avg_r: {s['avg_r']:.3f} | tp: {teacher_prob:.2f}", flush=True)
+                  f"recon: {s['recon']:.5f} | avg_r: {s['avg_r']:.3f} | tp: {teacher_prob:.2f} | drift_p90: {s['drift_p90']:.3f}", flush=True)
         scheduler.step()
 
         # hard inference eval: learned gate vs fixed schedule, matched budgets
