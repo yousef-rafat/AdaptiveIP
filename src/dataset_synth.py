@@ -65,7 +65,7 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
             try:
                 local = hf_hub_download(self.repo, path, repo_type="dataset", token=self.token)
                 vr = VideoReader(local, num_threads=0)
-                yield _mp4_clip(vr, self.size, self.max_frames, self.augment)
+                yield path, _mp4_clip(vr, self.size, self.max_frames, self.augment)
             except Exception as e:
-                print("Exception: ", e)
+                print(f"Exception on {path}: {e}")
                 continue

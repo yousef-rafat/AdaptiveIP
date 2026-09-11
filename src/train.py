@@ -62,8 +62,6 @@ def load_core(name, task=None, size=None, device="cuda"):
         state_ch = 1
 
         def core_fn(x):
-            # our pipeline sends ImageNet-normalized (B,3,H,W) tensors
-            # DA3's inference() expects numpy (H,W,C) in [0,1] — convert
             x_raw = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
             imgs = [img.permute(1, 2, 0).cpu().numpy() for img in x_raw]
             pred = m.inference(imgs)
@@ -71,7 +69,7 @@ def load_core(name, task=None, size=None, device="cuda"):
             if not isinstance(depth, torch.Tensor):
                 depth = torch.from_numpy(depth)
             if depth.dim() == 2:   depth = depth.unsqueeze(0).unsqueeze(0)
-            elif depth.dim() == 3: depth = depth.unsqueeze(1)  # (N,H,W) -> (N,1,H,W)
+            elif depth.dim() == 3: depth = depth.unsqueeze(1)
             depth = depth.to(x.device).float()
             if depth.shape[-2:] != x.shape[-2:]:
                 depth = F.interpolate(depth, size=x.shape[-2:],
@@ -92,12 +90,9 @@ def load_core(name, task=None, size=None, device="cuda"):
         state_ch = 3
 
         def core_fn(x):
-            # our pipeline sends ImageNet-normalized (B,3,H,W) tensors
-            # MoGe-3 expects (3, H, W) with values in [0, 1] — convert
             x_raw = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
             imgs = [img for img in x_raw]
-            out = m.infer(imgs)  # list of dicts
-            # out[i] is a dict: points (H,W,3), depth (H,W), intrinsics (3,3), mask (H,W), normal (H,W,3)
+            out = m.infer(imgs)
             pts = torch.stack([torch.from_numpy(o["points"]).permute(2, 0, 1) for o in out])
             pts = pts.to(x.device).float()
             if pts.shape[-2:] != x.shape[-2:]:
@@ -213,7 +208,6 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         state={"g_ref": g_ref, "cleaned_hat_prev": cleaned_hat_prev,
                "frame_prev": frame_prev, "acc_flow": acc_flow,
                "acc_drift": acc_drift})
-
 @torch.no_grad()
 def hard_eval_video(model, frames01, tau=None, interval=None, max_gap=None, chunk=4):
     """true inference path. returns (mse vs full-compute, refresh rate)."""
@@ -298,8 +292,9 @@ def train():
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     trainable = [p for p in model.parameters() if p.requires_grad]
 
-    TAUS = [0.3, 0.5, 0.7]
-    INTERVALS = [2, 3, 4, 6, 8, 12]
+    TAU_SWEEP = [0.3, 0.5, 0.7] 
+    INTERVALS = [2, 4, 8]
+    MAX_GAPS = [4, 8]
     TEACHER_DECAY = args.epochs - 1
     TRAINING_SAMPLES = args.num_samples
     best_val = None
@@ -313,7 +308,7 @@ def train():
         model.train()
         smoothed = None
 
-        for i, img in enumerate(dataset):
+        for i, (path, img) in enumerate(dataset):
             T = img.shape[1]
             n_seg = max(1, math.ceil(T / chunk))
             state = None
@@ -339,7 +334,7 @@ def train():
                 print(f"[skip] nan at epoch {epoch} step {i}")
                 optimizer.zero_grad()
                 continue
-        
+            
             # averaging over the world_size due to not using model(x)
             for p in trainable:
                 dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
@@ -364,7 +359,7 @@ def train():
         model.eval()
         agg = {}
         with torch.no_grad():
-            for i, img in enumerate(val_dataset):
+            for i, (path, img) in enumerate(val_dataset):
                 if i >= args.eval_videos:
                     break
                 if i % world_size != local_rank:
@@ -401,24 +396,34 @@ def train():
         rows = []
         model.eval()
         with torch.no_grad():
-            for i, img in enumerate(val_dataset):
+            for i, (path, img) in enumerate(val_dataset):
                 if i >= 30: break
                 frames = normalized_float(img.to(device, non_blocking=True))
-                for tau in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
+                
+                # pure learned (no inference safety)
+                for tau in TAU_SWEEP:
                     mt, rr = hard_eval_video(model, frames, tau=tau, chunk=chunk)
-                    rows.append(("learned", f"tau={tau}", mt, rr))
+                    rows.append(("learned", f"tau={tau}", path, mt, rr))
+                    
+                # pure fixed scheduler
                 for k in INTERVALS:
                     mt, rr = hard_eval_video(model, frames, interval=k, chunk=chunk)
-                    rows.append(("fixed", f"every={k}", mt, rr))
+                    rows.append(("fixed", f"every={k}", path, mt, rr))
+                    
+                # hybrid (Learned + Max Gap)
+                for tau in TAU_SWEEP:
+                    for mg in MAX_GAPS:
+                        mt, rr = hard_eval_video(model, frames, tau=tau, max_gap=mg, chunk=chunk)
+                        rows.append(("hybrid", f"tau={tau}|max_gap={mg}", path, mt, rr))
 
         with open(f"ip_benchmark-{name}.csv", "w", newline="") as fcsv:
             w = csv.writer(fcsv)
-            w.writerow(["mode", "setting", "mse_vs_full_compute", "refresh_rate"])
+            w.writerow(["mode", "setting", "filename", "mse_vs_full_compute", "refresh_rate"])
             w.writerows(rows)
 
         plt.figure(figsize=(7, 5))
         for mode in ("learned", "fixed"):
-            pts = sorted((100 * r[3], r[2]) for r in rows if r[0] == mode)
+            pts = sorted((100 * r[4], r[3]) for r in rows if r[0] == mode)
             plt.plot([p[0] for p in pts], [p[1] for p in pts], "o-",
                      label={"learned": "learned gate", "fixed": "fixed interval"}[mode])
         plt.xlabel("core calls (% of frames)"); plt.ylabel("MSE vs full-compute output")
