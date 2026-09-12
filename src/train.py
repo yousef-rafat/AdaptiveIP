@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from safetensors.torch import save_file
 from model import StreamingNet, block_flow
 from dataset_synth import HFStreamingVideos
+from huggingface_hub import hf_hub_download
 from huggingface_hub import HfApi, create_repo
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
@@ -24,7 +25,6 @@ MODELS = {
     "segformer-b0":    ("nvidia/segformer-b0-finetuned-ade-512-512", "segmentation", 512),
     "segformer-b5":    ("nvidia/segformer-b5-finetuned-ade-640-640", "segmentation", 640),
     "dpt-large":       ("Intel/dpt-large",                           "depth",        384),
-    "da3-giant":       ("depth-anything/DA3-GIANT-1.1",              "da3",          518),
     "moge-3-vitl":     ("Ruicheng/moge-3-vitl",                      "geometry",     518),
 }
 
@@ -50,40 +50,14 @@ def load_core(name, task=None, size=None, device="cuda"):
             d = raw.predicted_depth
             if d.dim() == 3: d = d.unsqueeze(1)
             return F.interpolate(d.float(), size=hw, mode="bilinear", align_corners=False)
-    elif task == "da3":
-        # pip install: git clone https://github.com/ByteDance-Seed/depth-anything-3 && pip install -e .
-        from depth_anything_3.api import DepthAnything3
-        m = DepthAnything3.from_pretrained(repo)
-        m = m.to(dtype=torch.float16)
-        m = torch.compile(m, dynamic=False)
-        m.eval()
-        for p in m.parameters():
-            p.requires_grad_(False)
-        state_ch = 1
-
-        def core_fn(x):
-            x_raw = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
-            imgs = [img.permute(1, 2, 0).cpu().numpy() for img in x_raw]
-            pred = m.inference(imgs)
-            depth = pred.depth
-            if not isinstance(depth, torch.Tensor):
-                depth = torch.from_numpy(depth)
-            if depth.dim() == 2:   depth = depth.unsqueeze(0).unsqueeze(0)
-            elif depth.dim() == 3: depth = depth.unsqueeze(1)
-            depth = depth.to(x.device).float()
-            if depth.shape[-2:] != x.shape[-2:]:
-                depth = F.interpolate(depth, size=x.shape[-2:],
-                                      mode="bilinear", align_corners=False)
-            return depth
-        return core_fn, state_ch, size, name
 
     elif task == "geometry":
         # MoGe-3: metric point maps, normal maps, FOV
-        # pip install: git clone https://github.com/microsoft/MoGe && pip install -e .
+        # pip install git+https://github.com/microsoft/MoGe.git -q
         from moge.model.v3 import MoGeModel
-        m = MoGeModel.from_pretrained(repo)
+        m = MoGeModel.from_pretrained(hf_hub_download(repo, "model.pt"))
         m = m.to(dtype=torch.float16)
-        m = torch.compile(m, dynamic=False)
+        m.infer = torch.compile(m.infer, dynamic=False)
         m.eval()
         for p in m.parameters():
             p.requires_grad_(False)
@@ -365,7 +339,7 @@ def train():
                 if i % world_size != local_rank:
                     continue
                 frames = normalized_float(img.to(device, non_blocking=True))
-                for tau in TAUS:
+                for tau in TAU_SWEEP:
                     mt, rr = hard_eval_video(model, frames, tau=tau, chunk=chunk)
                     agg.setdefault(("learned", tau), []).append((mt, rr))
                 for k in INTERVALS:
