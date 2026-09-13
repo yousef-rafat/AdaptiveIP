@@ -55,20 +55,15 @@ def load_core(name, task=None, size=None, device="cuda"):
         # MoGe-3: metric point maps, normal maps, FOV
         # pip install git+https://github.com/microsoft/MoGe.git -q
         from moge.model.v3 import MoGeModel
-        m = MoGeModel.from_pretrained(hf_hub_download(repo, "model.pt"))
-        m = m.to(dtype=torch.float16)
-        m.infer = torch.compile(m.infer, dynamic=False)
-        m.eval()
-        for p in m.parameters():
-            p.requires_grad_(False)
+        m = MoGeModel.from_pretrained(hf_hub_download(repo, "model.pt"), dtype=torch.float16).to(device)
         state_ch = 3
 
         def core_fn(x):
-            x_raw = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
-            imgs = [img for img in x_raw]
+            x = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
+            imgs = x.half()
             out = m.infer(imgs)
-            pts = torch.stack([torch.from_numpy(o["points"]).permute(2, 0, 1) for o in out])
-            pts = pts.to(x.device).float()
+            pts = out["points"] if isinstance(out, dict) else out.points
+            pts = torch.as_tensor(pts, device=x.device).float().permute(0, 3, 1, 2)
             if pts.shape[-2:] != x.shape[-2:]:
                 pts = F.interpolate(pts, size=x.shape[-2:],
                                     mode="bilinear", align_corners=False)
@@ -120,6 +115,10 @@ def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=Tru
         flow, conf = block_flow(frame_prev, ft) if frame_prev is not None else (None, None)
         teacher = teachers[:, t]
         first = g_ref is None
+
+        # detach the tensor from inference mode for autograd
+        if teacher.is_inference():
+            teacher = teacher.clone()
 
         if first:
             r = torch.ones(B, 1, 1, 1, device=device)
