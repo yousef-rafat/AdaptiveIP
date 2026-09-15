@@ -6,6 +6,7 @@ os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TQDM_DISABLE"] = "1"
 
 import torch
+import random
 from soap import SOAP
 import math, csv, argparse
 import torch.nn.functional as F
@@ -25,7 +26,7 @@ MODELS = {
     "segformer-b0":    ("nvidia/segformer-b0-finetuned-ade-512-512", "segmentation", 512),
     "segformer-b5":    ("nvidia/segformer-b5-finetuned-ade-640-640", "segmentation", 640),
     "dpt-large":       ("Intel/dpt-large",                           "depth",        384),
-    "moge-3-vitl":     ("Ruicheng/moge-3-vitl",                      "geometry",     518),
+    "da3-large":       ("depth-anything/DA3-LARGE-1.1",              "depth",        504),
 }
 
 def load_core(name, task=None, size=None, device="cuda"):
@@ -51,23 +52,30 @@ def load_core(name, task=None, size=None, device="cuda"):
             if d.dim() == 3: d = d.unsqueeze(1)
             return F.interpolate(d.float(), size=hw, mode="bilinear", align_corners=False)
 
-    elif task == "geometry":
-        # MoGe-3: metric point maps, normal maps, FOV
-        # pip install git+https://github.com/microsoft/MoGe.git -q
-        from moge.model.v3 import MoGeModel
-        m = MoGeModel.from_pretrained(hf_hub_download(repo, "model.pt"), dtype=torch.float16).to(device)
-        state_ch = 3
+    elif task == "da3":
+        from depth_anything_3.api import DepthAnything3
+        m = DepthAnything3.from_pretrained(repo).to(device)
+        m.eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        state_ch = 1
+        net = m.model
+        dtype = torch.float16
 
         def core_fn(x):
-            x = (x * _std.to(x.device) + _mean.to(x.device)).clamp(0, 1)
-            imgs = x.half()
-            out = m.infer(imgs)
-            pts = out["points"] if isinstance(out, dict) else out.points
-            pts = torch.as_tensor(pts, device=x.device).float().permute(0, 3, 1, 2)
-            if pts.shape[-2:] != x.shape[-2:]:
-                pts = F.interpolate(pts, size=x.shape[-2:],
-                                    mode="bilinear", align_corners=False)
-            return pts
+            B0 = x.shape[0]
+            x5 = x.reshape(B0, 1, *x.shape[1:])
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=dtype):
+                out = net(x5, None, None, [], False, False, "first")
+            d = out["depth"]
+            if d.dim() == 5:
+                d = d[..., 0] if d.shape[-1] == 1 else d[:, :, 0]
+            d = d[:, 0].float()
+            ixt = out.get("intrinsics")
+            if ixt is not None:
+                focal = ((ixt[..., 0, 0] + ixt[..., 1, 1]) / 2.0).reshape(B0)
+                d = d * (focal / 300.0).view(B0, 1, 1)
+            return d.unsqueeze(1)                     
 
         return core_fn, state_ch, size, name
 
@@ -87,100 +95,108 @@ class MirageReturn:
     stats: dict = None
     state: dict = None
 
-def forward_pass_streaming(noisy_batch, model, device, state=None, call_loss=True,
-                           teacher_prob=0.0, lambda_budget=0.1, target_r=0.35):
+def coverage_decide(max_skip):
+    def decide(gap, r):               
+        if gap < max_skip:
+            return torch.zeros_like(r, dtype=torch.bool)
+        return torch.ones_like(r, dtype=torch.bool)
+    return decide
+
+def policy_decide(tau=0.5, max_gap=8):
+    return lambda gap, r: (r > tau) | (gap >= max_gap)
+
+def forward_pass_streaming(noisy_batch, model, device, state=None,
+                           decide=None, price_ref=1.0, call_loss=True):
+    """decide(gap, r) -> (B,1,1,1) bool tensor. Defaults to the deployed rule.
+    Phase logic lives in train(); this function only executes the rule."""
+    if decide is None:
+        decide = lambda gap, r: (r > 0.5) | (gap >= 8)
+
     B, T, C, H, W = noisy_batch.shape
     frames = noisy_batch.to(device, non_blocking=True).float()
     if frames.max() > 1.5:
         frames = frames / 255.0
-    f = model.resize(frames.view(B * T, C, H, W)).view(B, T, C, model.size, model.size)
+    f = model.resize(frames.view(B*T, C, H, W)).view(B, T, C, model.size, model.size)
 
+    gap = 0 if state is None else state["gap"]
     if state is None:
-        g_ref = cleaned_hat_prev = frame_prev = None
-        acc_flow = acc_drift = None
+        g_ref = frame_prev = acc_flow = acc_drift = None
     else:
-        g_ref = state["g_ref"]; cleaned_hat_prev = state["cleaned_hat_prev"]
-        frame_prev = state["frame_prev"]; acc_flow = state["acc_flow"]
-        acc_drift = state["acc_drift"]
+        g_ref, frame_prev = state["g_ref"], state["frame_prev"]
+        acc_flow, acc_drift = state["acc_flow"], state["acc_drift"]
 
-    recon = budget = 0.0; budget_count = 0; refresh_sum = 0.0; cleaned_frames = []
-    drift_vals = []
-    teachers = model.run_core(f.reshape(B * T, C, model.size, model.size)) \
+    recon = torch.zeros((), device=device)
+    gate_l = torch.zeros((), device=device)
+    n_dec = n_skip = 0
+    e_logs, drift_vals, cleaned = [], [], []
+
+    teachers = model.run_core(f.reshape(B*T, C, model.size, model.size)) \
                   .view(B, T, model.state_ch, model.size, model.size)
 
-    # rolling state, teacher = frozen core's own output (label-free, universal)
     for t in range(T):
-        ft = f[:, t]
-        z = (ft - frame_prev).abs() if frame_prev is not None else torch.zeros_like(ft)
-        flow, conf = block_flow(frame_prev, ft) if frame_prev is not None else (None, None)
-        teacher = teachers[:, t]
-        first = g_ref is None
-
-        # detach the tensor from inference mode for autograd
+        ft = f[:, t]; teacher = teachers[:, t]
         if teacher.is_inference():
             teacher = teacher.clone()
+        z = (ft - frame_prev).abs() if frame_prev is not None else None
+        flow, conf = block_flow(frame_prev, ft) if frame_prev is not None else (None, None)
 
-        if first:
-            r = torch.ones(B, 1, 1, 1, device=device)
+        if g_ref is None:
             g = teacher
             refresh = torch.ones(B, 1, 1, 1, device=device, dtype=torch.bool)
-        else:
-            r = model.gate(model.gate_in(z, flow, acc_flow, conf, acc_drift))
-            tp = teacher_prob if model.training else 0.0
-            use_teacher = torch.rand(B, 1, 1, 1, device=device) < tp
-
-            # we accumulate all the the previous flows because of tiny errors from bilinear inter
-            hard_acc = acc_flow + flow
-            anchor = torch.where(use_teacher, cleaned_hat_prev, g_ref)
-            acc = torch.where(use_teacher, flow, hard_acc)
-
-            g_anchor = model.warp(anchor, acc)
-            delta, M = model.updater(z, g_anchor)
-            prop = g_anchor + M * delta
-            g = r * teacher + (1 - r) * prop
-            refresh = r > target_r
-            g_ref = torch.where(refresh, teacher, g_ref)
-            acc_flow = torch.where(refresh, torch.zeros_like(hard_acc), hard_acc)
-
-            # accumulate the residual's own work since the last refresh.
-            d_step = (M * delta).detach().abs().mean((1, 2, 3)) / model.drift_scale
-            acc_drift = torch.where(refresh.view(-1),
-                                     torch.zeros_like(d_step), acc_drift + d_step)
-
-        cleaned_frames.append(g)
-        if call_loss:
-            if not hasattr(model, "teacher_scale") or model.teacher_scale is None:
-                with torch.no_grad():
-                    model.teacher_scale = teacher.std().clamp_min(1e-6).item()
-            recon = recon + F.mse_loss(g, teacher) / (model.teacher_scale ** 2)
-            refresh_sum = refresh_sum + refresh.sum()
-            if not first:
-                budget = budget + r.mean()
-                budget_count += 1
-
-        if first:
             g_ref = teacher
             acc_flow = torch.zeros(B, 2, model.size, model.size, device=device)
             acc_drift = torch.zeros(B, device=device)
-        drift_vals.append(acc_drift)
-        cleaned_hat_prev = teacher
+        else:
+            r = model.gate(model.gate_in(z, flow, acc_flow, conf, acc_drift))
+
+            hard_acc = acc_flow + flow
+            g_anchor = model.warp(g_ref, hard_acc)
+            delta, M = model.updater(z, g_anchor)
+            prop = g_anchor + M * delta
+
+            # label: true cost of skipping THIS frame (action-independent)
+            with torch.no_grad():
+                e_t = F.mse_loss(prop, teacher) / teacher.std().clamp_min(1e-3) ** 2
+                tgt = torch.sigmoid(3.0 * (torch.log1p(e_t) - price_ref))
+                e_logs.append(math.log1p(e_t.item()))
+            gate_l = gate_l + F.binary_cross_entropy(
+                r.clamp(1e-4, 1 - 1e-4),
+                tgt.clamp(1e-4, 1 - 1e-4).view(1, 1, 1, 1).expand(B, 1, 1, 1))
+            n_dec += 1
+
+            refresh = decide(gap, r)
+            g = torch.where(refresh, teacher, prop)
+
+            g_ref = torch.where(refresh, teacher, g_ref)
+            acc_flow = torch.where(refresh, torch.zeros_like(hard_acc), hard_acc)
+            d_step = (M * delta).detach().abs().mean((1, 2, 3)) / model.drift_scale
+            acc_drift = torch.where(refresh.view(-1), torch.zeros_like(d_step),
+                                    acc_drift + d_step)
+
+            if call_loss:
+                scale2 = teacher.std().clamp_min(1e-3) ** 2
+                recon = recon + F.mse_loss(g, teacher) / scale2
+                if not bool(refresh.view(-1)[0]):
+                    n_skip += 1
+
+        cleaned.append(g); drift_vals.append(acc_drift)
+        gap = 0 if bool(refresh.view(-1)[0]) else gap + 1
         frame_prev = ft
 
-    cleaned = torch.stack(cleaned_frames, dim=1)
-    loss, stats = None, None
+    cleaned = torch.stack(cleaned, dim=1)
     if call_loss:
-        recon_mean = recon / T
-        avg_r = budget / max(budget_count, 1)
-        loss = recon_mean + lambda_budget * torch.relu(avg_r - target_r)
-        stats = {"recon": recon_mean.item(), "avg_r": avg_r.item(),
-                 "refresh_rate": (refresh_sum / T).item(),
-                 "drift_p90": torch.stack(drift_vals).quantile(0.9).item(),
-                 "teacher_prob": teacher_prob}
-
+        loss = recon / max(n_skip, 1) + gate_l / max(n_dec, 1)
+        stats = {"recon": (recon / max(n_skip, 1)).item(),
+                 "gate_bce": (gate_l / max(n_dec, 1)).item(),
+                 "refresh": 1.0 - n_skip / max(n_dec, 1),
+                 "e_med": sorted(e_logs)[len(e_logs) // 2],
+                 "drift_p90": torch.stack(drift_vals).quantile(0.9).item()}
+    else:
+        loss, stats = None, None
     return MirageReturn(cleaned, loss, stats,
-        state={"g_ref": g_ref, "cleaned_hat_prev": cleaned_hat_prev,
-               "frame_prev": frame_prev, "acc_flow": acc_flow,
-               "acc_drift": acc_drift})
+        {"g_ref": g_ref, "frame_prev": frame_prev,
+         "acc_flow": acc_flow, "acc_drift": acc_drift, "gap": gap})
+
 @torch.no_grad()
 def hard_eval_video(model, frames01, tau=None, interval=None, max_gap=None, chunk=4):
     """true inference path. returns (mse vs full-compute, refresh rate)."""
@@ -218,7 +234,6 @@ def train():
     ap.add_argument("--size", type=int, default=None)
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--chunk", type=int, default=None)
-    ap.add_argument("--lambda-budget", type=float, default=0.1)
     ap.add_argument("--target-r", type=float, default=0.35)
     ap.add_argument("--eval-videos", type=int, default=8)
     ap.add_argument("--num-samples", type=int, default=1_000)
@@ -230,7 +245,10 @@ def train():
     dist.init_process_group(backend="nccl", world_size=world_size, rank=local_rank)
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
-    torch.manual_seed(1234)
+
+    SEED = 1234
+    torch.manual_seed(SEED)
+    rng = random.Random(SEED)
 
     core_fn, state_ch, size, name = load_core(args.model, args.task, args.size, device=f"cuda:{local_rank}")
     model = StreamingNet(core_fn, state_ch, size, tau=0.5, up_base=64).to(device)
@@ -268,29 +286,37 @@ def train():
     TAU_SWEEP = [0.3, 0.5, 0.7] 
     INTERVALS = [2, 4, 8]
     MAX_GAPS = [4, 8]
-    TEACHER_DECAY = args.epochs - 1
     TRAINING_SAMPLES = args.num_samples
     best_val = None
+
+    DAGGER_START = 3
+    EXPLORE_P    = 0.3
+    price_ref = 0.5
+    mode_ema = {"sched": None, "policy": None}
+    mode_cnt = {"sched": 0, "policy": 0}
 
     if local_rank == 0:
         print(f"adaptive I/P on {name} | state_ch {state_ch} | size {size} | "
               f"wrapper params {model.count_parameters():,}", flush=True)
 
     for epoch in range(1, args.epochs + 1):
-        teacher_prob = max(0.0, 1.0 - (epoch - 1) / float(TEACHER_DECAY))
         model.train()
         smoothed = None
 
         for i, (path, img) in enumerate(dataset):
             T = img.shape[1]
+
+            if epoch < DAGGER_START or rng.random() < EXPLORE_P:
+                decide, mode = coverage_decide(rng.randint(1, 8)), "sched"
+            else:
+                decide, mode = policy_decide(), "policy"
+
             n_seg = max(1, math.ceil(T / chunk))
             state = None
             optimizer.zero_grad()
             for t0 in range(0, T, chunk):
                 out = forward_pass_streaming(img[:, t0:t0 + chunk], model, device,
-                                             state=state, teacher_prob=teacher_prob,
-                                             lambda_budget=args.lambda_budget,
-                                             target_r=args.target_r)
+                                             state=state, decide=decide, price_ref=price_ref)
                 state = out.state
                 (out.loss / n_seg).backward()
             out.state = None
@@ -316,6 +342,11 @@ def train():
             optimizer.step()
             optimizer.zero_grad()
 
+            vals = (out.stats["gate_bce"], out.stats["recon"], out.stats["refresh"])
+            mode_ema[mode] = vals if mode_ema[mode] is None else \
+                tuple(0.95 * a + 0.05 * b for a, b in zip(mode_ema[mode], vals))
+            mode_cnt[mode] += 1
+
             loss = out.loss.detach().item()
             smoothed = loss if smoothed is None else smoothed * 0.95 + 0.05 * loss
 
@@ -323,12 +354,14 @@ def train():
                 break
 
         if local_rank == 0:
-            s = out.stats
-            print(f"Epoch {epoch} | Loss: {smoothed:.5f} | "
-                  f"recon: {s['recon']:.5f} | avg_r: {s['avg_r']:.3f} | tp: {teacher_prob:.2f} | drift_p90: {s['drift_p90']:.3f}", flush=True)
+            s_, p_ = mode_ema["sched"], mode_ema["policy"]
+            s_txt = f"bce[s] {s_[0]:.4f} recon[s] {s_[1]:.5f}" if s_ is not None else "sched: n/a"
+            p_txt = (f"bce[p] {p_[0]:.4f} recon[p] {p_[1]:.5f} refresh[p] {p_[2]:.3f}"
+                     if p_ is not None else "policy: n/a (coverage epochs)")
+            print(f"Epoch {epoch} | Loss: {smoothed:.5f} | videos s/p {mode_cnt['sched']}/{mode_cnt['policy']} | "
+                  f"{s_txt} | {p_txt} | e_med {out.stats['e_med']:.2f}", flush=True)
         scheduler.step()
 
-        # hard inference eval: learned gate vs fixed schedule, matched budgets
         model.eval()
         agg = {}
         with torch.no_grad():

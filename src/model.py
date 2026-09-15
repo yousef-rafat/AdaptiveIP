@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -68,7 +69,7 @@ class DeltaUpdater(nn.Module):
             nn.Conv2d(base, base, 3, 1, 1), nn.GroupNorm(8, base), nn.GELU(),
             nn.Conv2d(base, out_ch + 1, 1),
         )
-        nn.init.zeros_(self.net[-1].weight)
+        nn.init.normal_(self.net[-1].weight, std=0.01)
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, z, g_prev):
@@ -88,7 +89,7 @@ class RefreshGate(nn.Module):
             nn.AdaptiveAvgPool2d(4), nn.Flatten(),
             nn.Linear(hid * 16, 1))
         nn.init.zeros_(self.net[-1].weight)
-        nn.init.constant_(self.net[-1].bias, 2.0)
+        nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, z):
         return torch.sigmoid(self.net(z)).view(-1, 1, 1, 1)
@@ -126,7 +127,7 @@ class StreamingNet(nn.Module):
         B = z.shape[0]
         f = torch.zeros_like(z[:, :2]) if flow is None else flow / 16.0
         st = (torch.zeros_like(z[:, :1]) if acc_flow is None else
-              acc_flow.abs().mean(1, keepdim=True).clamp(max=32.0) / 32.0)
+              torch.log1p(acc_flow.abs().mean(1, keepdim=True)) / math.log(65.0))
         c = torch.ones(B, device=z.device) if conf is None else conf
         c = c.view(B, 1, 1, 1).expand(B, 1, z.shape[-2], z.shape[-1])
         d = torch.zeros(B, device=z.device) if acc_drift is None else acc_drift.clamp(max=1.0)
