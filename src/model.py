@@ -127,10 +127,11 @@ class StreamingNet(nn.Module):
         B = z.shape[0]
         f = torch.zeros_like(z[:, :2]) if flow is None else flow / 16.0
         st = (torch.zeros_like(z[:, :1]) if acc_flow is None else
-              torch.log1p(acc_flow.abs().mean(1, keepdim=True)) / math.log(65.0))
+              torch.log1p(acc_flow.abs().mean(1, keepdim=True).clamp(max=96)) / math.log(97))
         c = torch.ones(B, device=z.device) if conf is None else conf
         c = c.view(B, 1, 1, 1).expand(B, 1, z.shape[-2], z.shape[-1])
-        d = torch.zeros(B, device=z.device) if acc_drift is None else acc_drift.clamp(max=1.0)
+        d = (torch.zeros(B, device=z.device) if acc_drift is None else
+             torch.log1p(acc_drift.clamp(max=64)) / math.log(65))
         d = d.view(B, 1, 1, 1).expand(B, 1, z.shape[-2], z.shape[-1])
         return torch.cat([z, f, st, c, d], 1)
 

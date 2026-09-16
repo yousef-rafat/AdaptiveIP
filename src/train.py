@@ -156,7 +156,8 @@ def forward_pass_streaming(noisy_batch, model, device, state=None,
 
             # label: true cost of skipping THIS frame (action-independent)
             with torch.no_grad():
-                e_t = F.mse_loss(prop, teacher) / teacher.std().clamp_min(1e-3) ** 2
+                scale2 = teacher.std().clamp_min(1e-3) ** 2
+                e_t = (F.mse_loss(prop, teacher) / scale2).clamp(max=30.0)
                 tgt = torch.sigmoid(3.0 * (torch.log1p(e_t) - price_ref))
                 e_logs.append(math.log1p(e_t.item()))
             gate_l = gate_l + F.binary_cross_entropy(
@@ -175,7 +176,7 @@ def forward_pass_streaming(noisy_batch, model, device, state=None,
 
             if call_loss:
                 scale2 = teacher.std().clamp_min(1e-3) ** 2
-                recon = recon + F.mse_loss(g, teacher) / scale2
+                recon = recon + (F.mse_loss(g, teacher) / scale2).clamp(max=30.0)
                 if not bool(refresh.view(-1)[0]):
                     n_skip += 1
 
@@ -189,7 +190,7 @@ def forward_pass_streaming(noisy_batch, model, device, state=None,
         stats = {"recon": (recon / max(n_skip, 1)).item(),
                  "gate_bce": (gate_l / max(n_dec, 1)).item(),
                  "refresh": 1.0 - n_skip / max(n_dec, 1),
-                 "e_med": sorted(e_logs)[len(e_logs) // 2],
+                 "e_med": sorted(e_logs)[len(e_logs) // 2] if e_logs else price_ref,
                  "drift_p90": torch.stack(drift_vals).quantile(0.9).item()}
     else:
         loss, stats = None, None
@@ -283,7 +284,7 @@ def train():
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     trainable = [p for p in model.parameters() if p.requires_grad]
 
-    TAU_SWEEP = [0.3, 0.5, 0.7] 
+    TAU_SWEEP = [0.1, 0.25, 0.5]
     INTERVALS = [2, 4, 8]
     MAX_GAPS = [4, 8]
     TRAINING_SAMPLES = args.num_samples
@@ -342,6 +343,8 @@ def train():
             optimizer.step()
             optimizer.zero_grad()
 
+            price_ref = max(0.95 * price_ref + 0.05 * out.stats["e_med"], 0.05)
+
             vals = (out.stats["gate_bce"], out.stats["recon"], out.stats["refresh"])
             mode_ema[mode] = vals if mode_ema[mode] is None else \
                 tuple(0.95 * a + 0.05 * b for a, b in zip(mode_ema[mode], vals))
@@ -359,8 +362,12 @@ def train():
             p_txt = (f"bce[p] {p_[0]:.4f} recon[p] {p_[1]:.5f} refresh[p] {p_[2]:.3f}"
                      if p_ is not None else "policy: n/a (coverage epochs)")
             print(f"Epoch {epoch} | Loss: {smoothed:.5f} | videos s/p {mode_cnt['sched']}/{mode_cnt['policy']} | "
-                  f"{s_txt} | {p_txt} | e_med {out.stats['e_med']:.2f}", flush=True)
+                  f"{s_txt} | {p_txt} | e_med {out.stats['e_med']:.2f} | price {price_ref:.2f}", flush=True)
         scheduler.step()
+
+        pr = torch.tensor([price_ref], device=device)
+        dist.all_reduce(pr, op=dist.ReduceOp.SUM); pr /= world_size
+        price_ref = pr.item()
 
         model.eval()
         agg = {}
