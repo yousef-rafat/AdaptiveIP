@@ -50,9 +50,10 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
                     yield f
         else:
             ds = load_dataset(self.repo, self.config, split=self.split, streaming=True, token=self.token)
+            ds = ds.decode(False)
             ds = ds.shuffle(buffer_size=512, seed=0)
             for row in ds:
-                yield row[self.video_key]
+                yield row[self.video_key]["path"]
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
@@ -63,6 +64,14 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
             if j % nshards != shard:      # row-level sharding: no download on skipped rows
                 continue
             try:
+                if self.mode == "rows":
+                    prefix = f"hf://datasets/{self.repo}"
+                    rest = path[len(prefix):].lstrip("/")
+
+                    revision = None
+                    if rest.startswith("@"):
+                        revision, rest = rest[1:].split("/", 1)
+
                 local = hf_hub_download(self.repo, path, repo_type="dataset", token=self.token)
                 vr = VideoReader(local, num_threads=0)
                 yield path, _mp4_clip(vr, self.size, self.max_frames, self.augment)
