@@ -67,14 +67,17 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
                 if self.mode == "rows":
                     prefix = f"hf://datasets/{self.repo}"
                     rest = path[len(prefix):].lstrip("/")
-
+            
                     revision = None
                     if rest.startswith("@"):
                         revision, rest = rest[1:].split("/", 1)
-
-                local = hf_hub_download(self.repo, path, repo_type="dataset", token=self.token)
+            
+                    local = hf_hub_download(
+                        self.repo, rest, revision=revision,
+                        repo_type="dataset", token=self.token,
+                    )
+                else:
+                    local = hf_hub_download(self.repo, path, repo_type="dataset", token=self.token)
+            
                 vr = VideoReader(local, num_threads=0)
                 yield path, _mp4_clip(vr, self.size, self.max_frames, self.augment)
-            except Exception as e:
-                print(f"Exception on {path}: {e}")
-                continue
