@@ -1,5 +1,5 @@
 """
-  python ablations.py --ngpus 2                    # DPT, 30 videos x 3 seeds (~1 h)
+  python ablations.py --ngpus 2                    # DPT, 30 videos x 3 seeds
   python ablations.py --core b5 --ngpus 2 --ckpts "<path>/ip_segformer-b5*.safetensors"""
 import os, glob, math, csv, random, argparse
 import numpy as np, pandas as pd
