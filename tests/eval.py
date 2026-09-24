@@ -1,29 +1,3 @@
-%%writefile test.py
-"""
-DPT-Large on MCL-JCV -- the third-dataset run (v4 engine, YUV loader).
-
-Dataset role in the paper: the REDUNDANCY EXTREME of the characterization
-axis (30 fps, high-res, mostly smooth motion). Expected outcome: fixed
-schedules near-optimal, adaptive ~ties, occasional wins on the few
-high-motion clips. A tie here is a RESULT -- it completes the
-burstiness <-> advantage story, not a failure.
-
-YUV handling:
-  - 4:2:0 planar, 8-bit, no header -> geometry auto-detected from file size
-    (MCL-JCV: 1920x1080x150). Loud error w/ file size if unmatched.
-  - BT.709 limited-range RGB conversion, bilinear chroma up. The conversion
-    choice CANCELS in MSE-vs-teacher (reference and rollouts share it);
-    consistency is what matters.
-  - ~466MB/file: per-worker download -> decode -> delete (blob included).
-
-Protocol parity (do not drift): same v4 windowed engine, same baseline
-family (intervals + dither@{60,66,75,85,95} x2 phases), same true-e_t
-tercile tiers, same matched-budget ratios as the EgoLife/DAVIS runs.
-Frames decoded to square 512 (all prior datasets passed square-512 too).
-
-Run:  python test.py            (full run)
-      python test.py --verify   (engine == naive, 1 truncated clip, then exit)
-"""
 import os
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 try:
@@ -58,7 +32,7 @@ MAX_VIDEOS  = 30
 MODEL_NAME  = "dpt-large"
 CKPT        = "/kaggle/input/datasets/yousefr/ip-dpt/ip_dpt-large (4).safetensors"  # seed-1 / primary ckpt
 OUT_CSV     = "mcljcv_dpt_results.csv"
-TOKEN       = os.environ.get("HF_TOKEN", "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")
+TOKEN       = os.environ.get("HF_TOKEN", "")
 HF_CACHE    = "/tmp/hf_mcl"          # outside the 20GB working dir
 assert WIN % CORE_BS == 0
 

@@ -1,25 +1,5 @@
-%%writefile eval_egolife.py
 """
-2-GPU EgoLife eval for SegFormer-B5 -- v4 (fixed + fast).
-
-v3 bug: compute_full() returns a LIST of chunks (OOM fix), but callers still
-tensor-index it -> TypeError. Fixing that alone re-arms: (a) host RAM
-(2 workers x ~18GB refs -> OOM on two T=150 videos), (b) ~680GB/video of PCIe
-re-pulls. v4 replaces the cache with a windowed engine:
-
-  - teacher runs ONCE per video -> WIN-frame fp16 windows on GPU;
-  - all ~40 settings run through each window as checkpointed state machines
-    (g_ref checkpointed to CPU per setting; small state kept as GPU tensor
-    REFERENCES -- step() rebinds, never mutates in place, so references are
-    exact snapshots);
-  - per setting, the sequence of model.step() calls is IDENTICAL to the naive
-    sequential rollout. `--verify` checks engine == naive bit-for-bit.
-
-RAM: ~10GB/worker regardless of T. Speed: teacher 1x, ~50-100GB PCIe/video,
-no per-frame .item() syncs, hf_transfer downloads, incremental CSV writes.
-
-Run:  python eval_egolife.py            (full run)
-      python eval_egolife.py --verify   (exactness check on video 1, then exit)
+EgoLife eval for SegFormer-B5 -- v4 (fixed + fast).
 """
 import os
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
@@ -58,7 +38,7 @@ PER_GROUP_CAP = 5
 MODEL_NAME  = "segformer-b5"
 CKPT   = "/kaggle/input/datasets/yousefr/ip-dpt/ip_segformer-b5 (1).safetensors"
 OUT_CSV = "egolife_results.csv"
-TOKEN  = os.environ.get("HF_TOKEN", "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")
+TOKEN  = os.environ.get("HF_TOKEN", "")
 assert WIN % CORE_BS == 0
 
 GRP_RE = re.compile(r"(DAY\d+)_(A\d+)_([A-Z]+)")

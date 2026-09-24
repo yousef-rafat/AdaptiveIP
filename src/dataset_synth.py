@@ -81,3 +81,5 @@ class HFStreamingVideos(torch.utils.data.IterableDataset):
             
                 vr = VideoReader(local, num_threads=0)
                 yield path, _mp4_clip(vr, self.size, self.max_frames, self.augment)
+            except Exception as e:
+                print(f"Exception: {e}")
