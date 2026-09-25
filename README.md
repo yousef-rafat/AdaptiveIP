@@ -17,3 +17,14 @@ https://github.com/user-attachments/assets/995c6f68-381d-4bfb-9377-df61fb922f3c
 | DAVIS · SegFormer-B5 | 1.22× | 8.0× | 21/30 | 19% |
 | MCL-JCV · DPT-Large | 1.40× | 12.0× | 29/30 | 36% |
 
+
+## How it works
+
+- A **1.3K-parameter gate** reads per-frame cues (frame difference, FFT
+  block-flow, accumulated warp and drift) and outputs a skip-cost score `r_t`.
+- **I-frame**: run the core model on the frame if score is below `tau (τ -> [0, 1])` 
+- **P-frame**: use the accumulated flow and add the residual mask instead of using the wrapped model
+  (~10³× smaller than the backbone).
+- **One knob**: τ controls how much error is allowed to exist (compute/quality tradeoff)
+- **Structural safety**: a cap over of how many frames to skip (default -> 4)
+
