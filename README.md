@@ -1,10 +1,9 @@
 # AdaptiveIP
 
-AdaptiveIP is a lightweight wrapper (40-140k parameters) over dense-prediction models (e.g. dpeth, segmentation)
-that skips unncessary redudant frames from being computed by the model without modifying the model's weights.
-
+AdaptiveIP is a lightweight wrapper (40–140k parameters) over dense-prediction models (e.g., depth, segmentation) that skips unnecessary, redundant frames instead of computing predictions for every frame.
 
 https://github.com/user-attachments/assets/995c6f68-381d-4bfb-9377-df61fb922f3c
+
 > AdaptiveIP runs 70% of the frames achieving 0.571 MSE | fixed every-2: 10.257 MSE | dither (70% of frames): 9.546 MSE
 
 ## Results (matched compute)
@@ -17,14 +16,10 @@ https://github.com/user-attachments/assets/995c6f68-381d-4bfb-9377-df61fb922f3c
 | DAVIS · SegFormer-B5 | 1.22× | 8.0× | 21/30 | 19% |
 | MCL-JCV · DPT-Large | 1.40× | 12.0× | 29/30 | 36% |
 
-
 ## How it works
 
-- A **1.3K-parameter gate** reads per-frame cues (frame difference, FFT
-  block-flow, accumulated warp and drift) and outputs a skip-cost score `r_t`.
-- **I-frame**: run the core model on the frame if score is below `tau (τ -> [0, 1])` 
-- **P-frame**: use the accumulated flow and add the residual mask instead of using the wrapped model
-  (~10³× smaller than the backbone).
-- **One knob**: τ controls how much error is allowed to exist (compute/quality tradeoff)
-- **Structural safety**: a cap over of how many frames to skip (default -> 4)
-
+- A **1.3K-parameter gate** reads per-frame cues (frame difference, FFT block-flow, accumulated warp and drift) and outputs a skip-cost score `r_t`.
+- **I-frame**: run the core model on the frame if the score is below `τ` (`τ ∈ [0, 1]`).
+- **P-frame**: use the accumulated flow and add the residual mask instead of running the wrapped model (~10³× smaller than the backbone).
+- **One knob**: `τ` controls the allowed error (compute/quality trade-off).
+- **Structural safety**: a cap on how many frames can be skipped (default: 4).
